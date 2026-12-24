@@ -47,7 +47,9 @@ impl Context<'_, '_> {
     pub(super) fn initialize(&self) -> ProgramResult {
         let a = self.accounts;
         let k = &self.keys;
-        if self.slot >= FUNDING_END {
+        let terms = Terms::new(self.slot)?;
+        terms.check_sponsor(a[3].key)?;
+        if self.slot >= terms.funding_end {
             return Err(Error::WrongPhase.into());
         }
         ore_mint(&a[6])?;
@@ -55,6 +57,7 @@ impl Context<'_, '_> {
         ore::<Treasury>(&a[8])?;
         let vault = Vault {
             signer_bump: k.bump,
+            terms,
             ..Vault::default()
         };
         self.create(0, &k.program, &[b"vault"], borsh::object_length(&vault)?)?;
@@ -87,8 +90,14 @@ impl Context<'_, '_> {
     }
 
     pub(super) fn subscribe(&self, v: &mut Vault, lamports: u64) -> ProgramResult {
-        if v.status != Status::Open || !(FUNDING_START..FUNDING_END).contains(&self.slot) {
+        if v.status != Status::Open
+            || !(v.terms.funding_start..v.terms.funding_end).contains(&self.slot)
+        {
             return Err(Error::WrongPhase.into());
+        }
+        v.terms.check_sponsor(self.accounts[3].key)?;
+        if v.terms.sponsor.is_some() && (lamports != MINIMUM || v.subscribers != 0) {
+            return Err(Error::FundingLimit.into());
         }
         let end = v
             .contributions
@@ -103,6 +112,7 @@ impl Context<'_, '_> {
         let receipt = Receipt {
             start: v.contributions,
             end,
+            sol_paid: 0,
         };
         self.create(
             4,
@@ -166,7 +176,7 @@ impl Context<'_, '_> {
             .checked_add(debit)
             .ok_or(ProgramError::ArithmeticOverflow)?;
         // Enforce the actual debit including rent and checkpoint top-ups.
-        if v.spent > SPEND_CAP || v.spent > v.contributions || debit == 0 {
+        if v.spent > v.terms.spend_cap() || v.spent > v.contributions || debit == 0 {
             return Err(Error::SpendLimit.into());
         }
         let m = ore::<Miner>(miner)?;

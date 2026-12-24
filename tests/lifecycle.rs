@@ -683,3 +683,160 @@ fn impairment_blocks_redemption_without_changing_shares() {
 
 #[cfg(feature = "fork-tests")]
 mod fork;
+
+#[test]
+#[ignore = "requires SBF builds"]
+fn pending_round_allows_sol_then_late_returns_without_double_payment() {
+    use uore::accounting::{allocation, provisional_allocation};
+    use uore::state::Receipt;
+    let (mut vm, k, a) = setup();
+    let b = Keypair::new();
+    vm.airdrop(&b.pubkey(), 500_000_000).unwrap();
+    let rent = vm.get_balance(&k.signer).unwrap();
+    let split = 33_333_333;
+    let claim = |u: &Keypair| k.instruction(ClaimSol, Some(u.pubkey())).unwrap();
+    let collect = |u: &Keypair| k.instruction(Collect, Some(u.pubkey())).unwrap();
+    let paid = |vm: &LiteSVM, u: &Keypair| {
+        Receipt::try_from_slice(&vm.get_account(&k.receipt(u.pubkey())).unwrap().data)
+            .unwrap()
+            .sol_paid
+    };
+    for (u, lamports) in [(&a, split), (&b, MINIMUM - split)] {
+        run(
+            &mut vm,
+            u,
+            k.instruction(Subscribe { lamports }, Some(u.pubkey()))
+                .unwrap(),
+        );
+    }
+    vm.warp_to_slot(FUNDING_END);
+    run(
+        &mut vm,
+        &a,
+        k.instruction(Deploy { round: 7 }, None).unwrap(),
+    );
+    let pool = MINIMUM - vault(&vm, &k).spent;
+    vm.warp_to_slot(MINING_END - 1);
+    assert!(send(&mut vm, &a, claim(&a)).is_err());
+    vm.warp_to_slot(MINING_END);
+    run(&mut vm, &b, sdk::checkpoint(b.pubkey(), k.signer, 7));
+    assert_ne!(read::<Miner>(&vm, miner_pda(k.signer).0).checkpoint_id, 7);
+    assert!(send(&mut vm, &b, k.instruction(Settle, None).unwrap()).is_err());
+    assert!(send(&mut vm, &a, collect(&a)).is_err());
+
+    let mut wrong = claim(&a);
+    wrong.accounts[4].pubkey = k.receipt(b.pubkey());
+    assert!(send(&mut vm, &a, wrong).is_err());
+    let mut unsigned = claim(&a);
+    unsigned.accounts[3].is_signer = false;
+    assert!(send(&mut vm, &b, unsigned).is_err());
+    assert_eq!(vault(&vm, &k).refunds_paid, 0);
+    for (u, start, end) in [(&b, split, MINIMUM), (&a, 0, split)] {
+        run(&mut vm, u, claim(u));
+        assert_eq!(
+            paid(&vm, u),
+            provisional_allocation(start, end, MINIMUM, pool).unwrap()
+        );
+        assert!(send(&mut vm, u, claim(u)).is_err());
+    }
+    let paid_b = paid(&vm, &b);
+    let balance = vm.get_balance(&k.signer).unwrap();
+    assert_eq!(balance + vault(&vm, &k).refunds_paid, rent + pool);
+    assert!(balance - rent <= 1);
+    assert_eq!(vault(&vm, &k).status, Status::Open);
+
+    // A delayed global reset followed by a real ORE checkpoint.
+    let mut board = read::<Board>(&vm, BOARD_ADDRESS);
+    board.start_slot = MINING_END;
+    board.end_slot = MINING_END + 50;
+    set_ore(&mut vm, BOARD_ADDRESS, board);
+    finish_round(&mut vm, &k, &b, 1_000);
+    let recovered = vm.get_balance(&k.signer).unwrap() - balance;
+    assert!(recovered > 0);
+    let final_pool = pool + recovered;
+    run(&mut vm, &a, claim(&a));
+    assert_eq!(
+        paid(&vm, &a),
+        provisional_allocation(0, split, MINIMUM, final_pool).unwrap()
+    );
+    run(&mut vm, &b, k.instruction(Settle, None).unwrap());
+    assert_eq!(vault(&vm, &k).refund_pool, final_pool);
+    // A holder without a share ATA can collect SOL now and shares later.
+    let pre = vm.get_balance(&k.signer).unwrap();
+    assert!(send(&mut vm, &b, collect(&b)).is_err());
+    assert_eq!(paid(&vm, &b), paid_b);
+    run(&mut vm, &b, claim(&b));
+    assert_eq!(
+        pre - vm.get_balance(&k.signer).unwrap(),
+        allocation(split, MINIMUM, MINIMUM, final_pool).unwrap() - paid_b
+    );
+    assert!(send(&mut vm, &b, claim(&b)).is_err());
+    for u in [&a, &b] {
+        atas(&mut vm, &k, u);
+        run(&mut vm, u, collect(u));
+        assert!(send(&mut vm, u, claim(u)).is_err());
+    }
+    assert_eq!(vm.get_balance(&k.signer).unwrap(), rent);
+    assert_eq!(vault(&vm, &k).refunds_paid, final_pool);
+    assert_eq!(
+        shares(&vm, &k, a.pubkey()) + shares(&vm, &k, b.pubkey()),
+        900
+    );
+}
+
+#[test]
+#[ignore = "requires SBF builds"]
+fn full_capacity_mixed_refunds_conserve_every_unit() {
+    use uore::state::{MAX_SUBSCRIBERS, MIN_SUBSCRIPTION};
+    let (mut vm, k, sponsor) = setup();
+    let rent = vm.get_balance(&k.signer).unwrap();
+    let subscribe = |u: &Keypair, lamports| {
+        k.instruction(Subscribe { lamports }, Some(u.pubkey()))
+            .unwrap()
+    };
+    let mut users = Vec::new();
+    for i in 0..MAX_SUBSCRIBERS {
+        let user = Keypair::new();
+        vm.airdrop(&user.pubkey(), 80_000_000).unwrap();
+        run(
+            &mut vm,
+            &user,
+            subscribe(&user, MIN_SUBSCRIPTION + u64::from(i)),
+        );
+        users.push(user);
+    }
+    assert!(send(&mut vm, &sponsor, subscribe(&sponsor, MIN_SUBSCRIPTION)).is_err());
+    vm.warp_to_slot(FUNDING_END);
+    run(
+        &mut vm,
+        &sponsor,
+        k.instruction(Deploy { round: 7 }, None).unwrap(),
+    );
+    finish_round(&mut vm, &k, &sponsor, 1_000_003);
+    vm.warp_to_slot(MINING_END);
+    let gross = vm.get_balance(&k.signer).unwrap() - rent;
+    for u in users.iter().step_by(2) {
+        run(
+            &mut vm,
+            u,
+            k.instruction(ClaimSol, Some(u.pubkey())).unwrap(),
+        );
+    }
+    run(&mut vm, &sponsor, k.instruction(Settle, None).unwrap());
+    assert_eq!(vault(&vm, &k).refund_pool, gross);
+    let mut collected = 0;
+    for u in users.iter().rev() {
+        atas(&mut vm, &k, u);
+        run(
+            &mut vm,
+            u,
+            k.instruction(Collect, Some(u.pubkey())).unwrap(),
+        );
+        collected += shares(&vm, &k, u.pubkey());
+        assert!(vm.get_account(&k.receipt(u.pubkey())).is_none());
+    }
+    assert_eq!(collected, vault(&vm, &k).initial_supply);
+    assert_eq!(shares(&vm, &k, k.signer), 0);
+    assert_eq!(vault(&vm, &k).refunds_paid, gross);
+    assert_eq!(vm.get_balance(&k.signer).unwrap(), rent);
+}

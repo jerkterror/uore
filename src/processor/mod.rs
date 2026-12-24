@@ -71,7 +71,8 @@ pub fn process_instruction(
         Action::Subscribe { lamports } => ctx.subscribe(&mut vault, lamports)?,
         Action::Deploy { round } => ctx.deploy(&mut vault, round)?,
         Action::Settle => ctx.settle(&mut vault)?,
-        Action::Collect => ctx.collect(&vault)?,
+        Action::Collect => ctx.collect(&mut vault)?,
+        Action::ClaimSol => ctx.claim_sol(&mut vault)?,
         Action::Sync => ctx.sync(&mut vault)?,
         Action::Redeem(request) => ctx.redeem(&mut vault, request)?,
     }

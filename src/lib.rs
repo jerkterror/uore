@@ -26,6 +26,8 @@ pub enum Error {
     PendingRound,
     InvalidAccount,
     UnsettledExit,
+    NothingDue,
+    SponsorRequired,
 }
 
 impl From<Error> for ProgramError {

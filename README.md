@@ -6,7 +6,7 @@ uORE is a classic SPL token representing transferable shares in one ORE miner. A
 
 The vault divides live net backing by outstanding share supply to estimate ORE per uORE. A public `Sync` records this snapshot without writing to the mint or any token account. Redemption reads the current miner, treasury and mint directly, so accrued rewards count even before the next sync.
 
-**Local testing only.** The program uses synthetic slots and funding limits. There is no public deployment, audit, verified production binary or approved launch configuration. Do not send funds.
+**Local testing only.** The default build uses synthetic slots. The optional pilot build is for a single-sponsor rehearsal. No public deployment, independently audited release, verified production binary or approved launch configuration exists. Do not send funds.
 
 ## Run the prototype
 
@@ -22,6 +22,31 @@ scripts/test-sbf.sh
 The script fetches [ORE at the pinned revision](https://github.com/regolith-labs/ore/tree/0dcb5c73efff8aecffccbcdfbc04d59faafb671c) in a temporary directory, builds ORE and uORE, and runs the local accounting and lifecycle suites. Pass `--nocapture` for per-instruction compute usage. For repeat runs, set `ORE_SO` to an existing build of the same revision. Plain `cargo test` skips tests that require both SBF binaries.
 
 [The integration tests](tests/lifecycle.rs) run in LiteSVM. ORE genesis accounts, global round resets, and external changes to rewards or account state are simulated. The actual compiled programs handle deployment, checkpointing, claims, token operations and vault state transitions. No RPC endpoint, wallet or validator is required.
+
+## Rehearse a capped series and ORE round reset
+
+```sh
+scripts/test-reset.sh
+# Reuse the same finalized account capture for either fork test
+FORK_JSON=target/fork/mainnet.json scripts/test-reset.sh
+FORK_JSON=target/fork/mainnet.json scripts/test-lp.sh
+```
+
+The [reset test](tests/fork/reset.rs) makes a single read of public mainnet accounts unless you supply a capture. It loads the deployed ORE, Entropy and ORE Mint programs in LiteSVM. All signers are disposable and every transaction executes locally. Older 11-account captures support only the LP test.
+
+The test creates a local round at the captured board's round number and supplies a local entropy commitment, seed and slot hash. An outside miner opens the round. The deployed programs handle entropy sampling and reveal, [ORE reset](https://github.com/regolith-labs/ore/blob/0dcb5c73efff8aecffccbcdfbc04d59faafb671c/program/src/reset.rs), treasury minting, checkpoint and redemption. The harness compares an on-time reset with a reset delayed past the original checkpoint deadline. It also checks an expired checkpoint, a skipped round, unsuccessful funding and rejection of a second deployment. The small simulated competition and controlled entropy make the payouts unsuitable for estimating returns.
+
+The runner compiles the `pilot` feature into `target/pilot` with a fresh public key in `UORE_PILOT_SPONSOR`. The private key stays in memory. A pilot build without a sponsor cannot initialize. The sponsor can initialize and fund one series. Anyone can trigger the fixed mining policy and settlement. Transfers and redemptions remain open to holders.
+
+| Rehearsal parameter | Limit |
+| --- | --- |
+| Subscription | One payment of exactly 0.1 SOL by the designated sponsor |
+| Funding | 300 slots starting with initialization |
+| Mining | The following 600 slots, at most one already-open round |
+| Mining amount | 0.001 SOL on each of 25 squares |
+| Gross signer debit | 0.035 SOL maximum including miner rent and checkpoint costs |
+
+Program deployment, account setup, receipt rent, network fees and any LP capital have separate costs. The test build uses a disposable sponsor and is unsuitable for deployment.
 
 ## Test a uORE/ORE pool on a local fork
 
@@ -58,7 +83,7 @@ The [accounting module](src/accounting.rs) uses integer ratios for entitlements 
 
 ## Program flow
 
-Use [`Addresses::instruction`](src/instruction.rs) to construct the Borsh instructions. Clients built for the earlier prototype must rebuild the account lists and derive both token accounts with the classic SPL Token program. This build initializes a new series and provides no migration for previously created mints. The program derives a single vault, signer and mint from its program ID. It checks account addresses and permissions against the same builder. The signer is a separate system wallet. The wrapper exposes no arbitrary signing or withdrawal instruction.
+Use [`Addresses::instruction`](src/instruction.rs) to construct the Borsh instructions. The vault and receipt layouts changed to record funding terms and prior SOL payments. Rebuild clients and initialize a new series. There is no migration for earlier accounts. Derive both token accounts with the classic SPL Token program. The program derives a single vault, signer and mint from its program ID. It checks account addresses and permissions against the same builder. The signer is a separate system wallet. The wrapper exposes no arbitrary signing or withdrawal instruction.
 
 | Action | Caller and effect |
 | --- | --- |
@@ -66,12 +91,21 @@ Use [`Addresses::instruction`](src/instruction.rs) to construct the Borsh instru
 | `Subscribe` | Each depositor signs once. The receipt records a cumulative contribution interval. |
 | `Deploy` | Anyone can trigger the fixed square selection for an already open round. The wrapper checks the actual SOL debit, including miner rent and checkpoint costs. |
 | ORE checkpoint | Anyone can call `ore_api::sdk::checkpoint` directly for the signer. The last deployment must be checkpointed before the next deployment or settlement. Expired rounds can forfeit rewards. |
-| `Settle` | Anyone can finalize after mining or after a failed funding window. The vault fixes the refund pool, mints against positive backing and revokes mint authority atomically. Zero proceeds close the series without shares. |
-| `Collect` | The depositor signs for their SOL and escrowed shares. Each allocation uses cumulative floors, so collection order cannot change payouts. Closing the receipt returns its rent. |
+| `ClaimSol` | The depositor can withdraw available SOL after mining ends or funding fails, including while the last checkpoint is pending. No token account is required. The receipt stays open. |
+| `Settle` | Anyone can finalize after mining or after a failed funding window. The vault verifies the last checkpoint, fixes total refunds including prior payments, mints against positive backing and revokes mint authority atomically. Zero proceeds close the series without shares. |
+| `Collect` | After settlement the depositor signs for remaining SOL and escrowed shares. Closing the receipt returns its rent. No earlier SOL withdrawal is required. |
 | `Sync` | Anyone can refresh the backing snapshot. Zero backing with positive supply flags impairment. A sync after backing recovers restores active status. |
 | `Redeem` | The holder signs with a basis-point amount, maximum raw cost, minimum ORE payout and expiry slot. The program measures the claim, burns shares, pays only the measured increase and reloads the miner and supply. |
 
 Create the holder's associated uORE token account before collecting shares and their associated ORE token account before redeeming. Both use classic SPL Token and 11 decimals. A direct token burn pays nothing. Burning the final shares outside the wrapper permanently orphans the position. Small balances may be below the minimum one-basis-point exit.
+
+### Recover SOL during a delayed round
+
+1. Check the vault's funding and mining deadlines. Once spending has ended, call `ClaimSol` with the depositor's signature. The program pays the available portion above the signer's rent floor. Repeating the call without additional entitlement returns `NothingDue`.
+2. Check the actual ORE miner after each checkpoint attempt. A successful transaction can leave the round pending. Monitor the board, the round's `closes_at`, and the miner's `checkpoint_id`. Have a second caller retry after the board advances. Expiry can forfeit the deployed SOL returns and ORE rewards.
+3. When the last deployment is checkpointed and the miner has no outstanding SOL return, call `Settle` and then `Collect`. If a share account is missing, the depositor can still use `ClaimSol` first and collect shares later.
+
+The [refund arithmetic](src/accounting.rs) adds prior payouts back to the current distributable balance. While the pool can still grow, each depositor may withdraw up to the floor of their own proportional amount. Settlement uses the difference of cumulative floors to allocate every remaining lamport precisely. Both paths deduct the amount already paid on that receipt. This leaves at most a rounding remainder before settlement. If ORE never finalizes, shares and any unresolved round proceeds remain unavailable.
 
 ## Test parameters and limits
 
@@ -79,4 +113,4 @@ Create the holder's associated uORE token account before collecting shares and t
 
 The wrapper signs one [ORE deployment](https://github.com/regolith-labs/ore/blob/0dcb5c73efff8aecffccbcdfbc04d59faafb671c/program/src/deploy.rs) per trigger. A funded permissionless automation account would allow direct ORE calls outside the wrapper's slot checks. This implementation keeps automation empty and skips rounds waiting for their first deployment.
 
-Before any pilot, verify the deployed ORE binary and layouts, exercise global resets and expiry on a fork, select real funding terms, measure redemption rounding and transaction limits, test wallet support, and obtain independent program and economic review. The current tests do not establish production compatibility or liquidity.
+Before a funded pilot, approve the sponsor and limits, record the program ID and upgrade authority policy, verify the release binary and external program identities, and repeat the reset and recovery tests with the release settings. Confirm wallet behavior, transaction limits, checkpoint monitoring and a backup caller. Obtain independent program and economic review. The local tests do not establish production compatibility or liquidity.

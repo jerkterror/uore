@@ -66,6 +66,16 @@ pub fn allocation(start: u64, end: u64, total: u64, pool: u64) -> Result<u64> {
     Ok(floor(end, pool, total)? - floor(start, pool, total)?)
 }
 
+/// Before settlement the pool can still grow. A difference of cumulative
+/// floors can shrink by one when that happens. Flooring this receipt's
+/// own fraction instead is monotone and never exceeds its final allocation.
+pub fn provisional_allocation(start: u64, end: u64, total: u64, pool: u64) -> Result<u64> {
+    if start >= end || end > total {
+        return Err(ProgramError::InvalidArgument);
+    }
+    floor(end - start, pool, total)
+}
+
 impl Snapshot {
     pub fn read(slot: u64, miner: &Miner, treasury: &Treasury, supply: u64) -> Result<Self> {
         let current = treasury.rewards_factor.to_i80f48().to_bits();

@@ -9,15 +9,26 @@ use solana_program::{
 use solana_system_interface::{instruction as system, program::ID as SYSTEM};
 use spl_token::instruction::{self as token, AuthorityType};
 
-use super::Context;
+use super::{write, Context};
 use crate::{
-    accounting::{allocation, Snapshot},
+    accounting::{allocation, provisional_allocation, Snapshot},
     state::*,
     validation::{ore, share_supply, token_balance},
     Error,
 };
 
 impl Context<'_, '_> {
+    // After the last possible deployment the signer can only receive more
+    // SOL or pay receipts. Add payouts back to recover the gross pool.
+    fn gross_pool(&self, v: &Vault) -> Result<u64, ProgramError> {
+        self.accounts[1]
+            .lamports()
+            .checked_sub(Rent::get()?.minimum_balance(0))
+            .ok_or(ProgramError::InsufficientFunds)?
+            .checked_add(v.refunds_paid)
+            .ok_or(ProgramError::ArithmeticOverflow)
+    }
+
     pub(super) fn settle(&self, v: &mut Vault) -> ProgramResult {
         if !v.can_settle(self.slot) {
             return Err(Error::WrongPhase.into());
@@ -47,10 +58,7 @@ impl Context<'_, '_> {
             }
             Snapshot::read(self.slot, &miner, &ore::<Treasury>(&a[5])?, 0)?
         };
-        v.refund_pool = a[1]
-            .lamports()
-            .checked_sub(Rent::get()?.minimum_balance(0))
-            .ok_or(ProgramError::InsufficientFunds)?;
+        v.refund_pool = self.gross_pool(v)?;
         let supply = snapshot.backing;
         if supply > 0 {
             self.signed(token::mint_to_checked(
@@ -97,7 +105,68 @@ impl Context<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn collect(&self, v: &Vault) -> ProgramResult {
+    fn receipt(&self) -> Result<Receipt, ProgramError> {
+        let info = &self.accounts[4];
+        if info.owner != &self.keys.program {
+            return Err(ProgramError::IllegalOwner);
+        }
+        Ok(Receipt::try_from_slice(&info.try_borrow_data()?)?)
+    }
+
+    fn pay_sol(&self, v: &mut Vault, r: &mut Receipt) -> Result<u64, ProgramError> {
+        let (pool, due) = if v.status == Status::Open {
+            if !v.can_settle(self.slot) {
+                return Err(Error::WrongPhase.into());
+            }
+            let pool = self.gross_pool(v)?;
+            (
+                pool,
+                provisional_allocation(r.start, r.end, v.contributions, pool)?,
+            )
+        } else {
+            (
+                v.refund_pool,
+                allocation(r.start, r.end, v.contributions, v.refund_pool)?,
+            )
+        };
+        let amount = due
+            .checked_sub(r.sol_paid)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        if amount > 0 {
+            v.refunds_paid = v
+                .refunds_paid
+                .checked_add(amount)
+                .filter(|&paid| paid <= pool)
+                .ok_or(ProgramError::InsufficientFunds)?;
+            r.sol_paid = due;
+            self.signed(system::transfer(
+                &self.keys.signer,
+                self.accounts[3].key,
+                amount,
+            ))?;
+        }
+        Ok(amount)
+    }
+
+    pub(super) fn claim_sol(&self, v: &mut Vault) -> ProgramResult {
+        let mut r = self.receipt()?;
+        let lamports = self.pay_sol(v, &mut r)?;
+        if lamports == 0 {
+            return Err(Error::NothingDue.into());
+        }
+        write(&self.accounts[4], &r)?;
+        msg!(
+            "Claimed SOL vault={} slot={} owner={} lamports={} receipt_paid={}",
+            self.keys.vault,
+            self.slot,
+            self.accounts[3].key,
+            lamports,
+            r.sol_paid
+        );
+        Ok(())
+    }
+
+    pub(super) fn collect(&self, v: &mut Vault) -> ProgramResult {
         if v.status == Status::Open {
             return Err(Error::WrongPhase.into());
         }
@@ -105,13 +174,8 @@ impl Context<'_, '_> {
         let k = &self.keys;
         let owner = &a[3];
         let info = &a[4];
-        if info.owner != &k.program {
-            return Err(ProgramError::IllegalOwner);
-        }
-        let r = Receipt::try_from_slice(&info.try_borrow_data()?)?;
-        let payout = |pool| allocation(r.start, r.end, v.contributions, pool);
-        let shares = payout(v.initial_supply)?;
-        let lamports = payout(v.refund_pool)?;
+        let mut r = self.receipt()?;
+        let shares = allocation(r.start, r.end, v.contributions, v.initial_supply)?;
         if shares > 0 {
             token_balance(&a[6], &k.mint, owner.key)?;
             self.signed(token::transfer_checked(
@@ -125,9 +189,7 @@ impl Context<'_, '_> {
                 TOKEN_DECIMALS,
             )?)?;
         }
-        if lamports > 0 {
-            self.signed(system::transfer(&k.signer, owner.key, lamports))?;
-        }
+        let lamports = self.pay_sol(v, &mut r)?;
         // Return receipt rent. No new receipts can be created after funding.
         let total = owner
             .lamports()

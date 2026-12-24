@@ -4,17 +4,23 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use solana_program::{clock::Clock, pubkey};
 mod raydium;
+mod reset;
 use raydium::{Pool, CONFIG, CPMM, FEE};
 
-fn fork() -> LiteSVM {
-    let file = std::fs::read(std::env::var("FORK_JSON").expect("use scripts/test-lp.sh")).unwrap();
+fn fork(binary: &str, reset: bool) -> (LiteSVM, u64) {
+    let file = std::fs::read(std::env::var("FORK_JSON").expect("use a fork test script")).unwrap();
     let response: serde_json::Value = serde_json::from_slice(&file).unwrap();
     let result = &response["result"];
     let values = result["value"]
         .as_array()
         .expect("missing getMultipleAccounts response");
-    assert_eq!(values.len(), 11);
-    println!("mainnet slot={}", result["context"]["slot"]);
+    // The original 11-account captures can still replay the LP test.
+    assert!(
+        values.len() == 18 || (!reset && values.len() == 11),
+        "use a fresh fork capture"
+    );
+    let slot = result["context"]["slot"].as_u64().unwrap();
+    println!("mainnet slot={slot}");
     let account = |n: usize| {
         let v = &values[n];
         Account {
@@ -27,7 +33,13 @@ fn fork() -> LiteSVM {
     };
     let mut vm = LiteSVM::new();
     let loader = pubkey!("BPFLoaderUpgradeab1e11111111111111111111111");
-    for (idx, key) in [(0, CPMM), (4, ore_api::ID)] {
+    let mut programs = vec![(4, ore_api::ID)];
+    if reset {
+        programs.extend([(11, entropy_api::ID), (13, ore_mint_api::ID)]);
+    } else {
+        programs.push((0, CPMM));
+    }
+    for (idx, key) in programs {
         let p = account(idx);
         let d = account(idx + 1);
         assert_eq!((p.owner, d.owner), (loader, loader));
@@ -44,21 +56,33 @@ fn fork() -> LiteSVM {
         println!("program={key} deploy_slot={deploy_slot}");
         vm.add_program(key, &d.data[45..]).unwrap();
     }
-    for (idx, key, owner) in [
-        (2, CONFIG, CPMM),
-        (3, FEE, spl_token::ID),
+    let mut accounts = vec![
         (6, MINT_ADDRESS, spl_token::ID),
         (7, TREASURY_ADDRESS, ore_api::ID),
         (8, treasury_tokens_address(), spl_token::ID),
         (9, BOARD_ADDRESS, ore_api::ID),
         (10, CONFIG_ADDRESS, ore_api::ID),
-    ] {
+    ];
+    if reset {
+        accounts.extend([
+            (15, VAR_ADDRESS, entropy_api::ID),
+            (16, ore_mint_api::state::authority_pda().0, ore_mint_api::ID),
+            (
+                17,
+                ADMIN_FEE_COLLECTOR,
+                solana_system_interface::program::ID,
+            ),
+        ]);
+    } else {
+        accounts.extend([(2, CONFIG, CPMM), (3, FEE, spl_token::ID)]);
+    }
+    for (idx, key, owner) in accounts {
         let a = account(idx);
         assert_eq!(a.owner, owner);
         vm.set_account(key, a).unwrap();
     }
-    vm.add_program_from_file(PROGRAM, UORE_SO).unwrap();
-    vm
+    vm.add_program_from_file(PROGRAM, binary).unwrap();
+    (vm, slot)
 }
 
 fn launch(vm: &mut LiteSVM, k: &Addresses, lp: &Keypair) {
@@ -100,7 +124,7 @@ fn launch(vm: &mut LiteSVM, k: &Addresses, lp: &Keypair) {
 #[test]
 #[ignore = "requires a captured mainnet bank and a matching SBF build"]
 fn classic_shares_in_raydium_cpmm() {
-    let mut vm = fork();
+    let (mut vm, _) = fork(UORE_SO, false);
     let k = Addresses::new(PROGRAM);
     let lp = Keypair::new();
     let trader = Keypair::new();

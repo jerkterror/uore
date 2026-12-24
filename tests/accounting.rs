@@ -192,3 +192,24 @@ fn repeated_minimum_claims_track_fee_redistribution() {
         final_state.backing
     );
 }
+
+#[test]
+fn interim_sol_cannot_exceed_a_later_final_allocation() {
+    use uore::accounting::provisional_allocation;
+    // Final cumulative floors can drop from one to zero as the pool grows.
+    assert_eq!(allocation(2, 3, 5, 2).unwrap(), 1);
+    assert_eq!(allocation(2, 3, 5, 3).unwrap(), 0);
+    assert_eq!(provisional_allocation(2, 3, 5, 2).unwrap(), 0);
+    let mut next = samples(8521);
+    for _ in 0..10_000 {
+        let total = next().max(1);
+        let start = next() % total;
+        let end = start + 1 + next() % (total - start);
+        let first = next();
+        let second = first.saturating_add(next());
+        let a = provisional_allocation(start, end, total, first).unwrap();
+        let b = provisional_allocation(start, end, total, second).unwrap();
+        let final_amount = allocation(start, end, total, second).unwrap();
+        assert!(a <= b && b <= final_amount && final_amount - b <= 1);
+    }
+}

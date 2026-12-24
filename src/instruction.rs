@@ -30,6 +30,7 @@ pub enum Action {
     Collect,
     Sync,
     Redeem(Redemption),
+    ClaimSol,
 }
 
 pub struct Addresses {
@@ -115,7 +116,7 @@ impl Addresses {
                 readonly(TOKEN),
                 readonly(ATA),
             ]),
-            Action::Subscribe { .. } => accounts.extend([
+            Action::Subscribe { .. } | Action::ClaimSol => accounts.extend([
                 AccountMeta::new(wallet()?, true),
                 writable(self.receipt(wallet()?)),
                 readonly(SYSTEM),
