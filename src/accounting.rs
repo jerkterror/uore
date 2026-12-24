@@ -109,13 +109,13 @@ impl Snapshot {
         floor(shares, self.backing, self.supply)
     }
 
-    /// Only for the Scaled UI Amount extension. Never used to price a burn.
-    pub fn multiplier(&self) -> Option<f64> {
+    /// Approximate net ORE per whole uORE for clients. Settlement uses integer amounts.
+    #[cfg(not(target_os = "solana"))]
+    pub fn estimated_ore_per_share(&self) -> Option<f64> {
         if self.supply == 0 || self.backing == 0 {
             return None;
         }
-        let m = self.backing as f64 / self.supply as f64;
-        m.is_normal().then_some(m)
+        Some(self.backing as f64 / self.supply as f64)
     }
 
     pub fn quote(&self, bps: u16) -> Result<Quote> {

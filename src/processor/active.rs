@@ -4,10 +4,7 @@ use ore_api::{
     state::Board,
 };
 use solana_program::{entrypoint::ProgramResult, msg, program_error::ProgramError};
-use spl_token_2022::{
-    extension::scaled_ui_amount::instruction::update_multiplier, instruction::burn_checked,
-    ID as SHARES,
-};
+use spl_token::instruction::{burn_checked, transfer_checked};
 
 use super::{invoke, Context};
 use crate::{
@@ -18,32 +15,18 @@ use crate::{
 };
 
 impl Context<'_, '_> {
-    fn rebase(&self, v: &mut Vault, snapshot: Snapshot, scale: f64) -> ProgramResult {
+    fn record_snapshot(&self, v: &mut Vault, snapshot: Snapshot) {
         let k = &self.keys;
         v.status = if snapshot.supply == 0 {
             Status::Orphaned
         } else if snapshot.backing == 0 {
             Status::Impaired
         } else {
-            let next = snapshot.multiplier().ok_or(Error::Unavailable)?;
-            if next != scale {
-                self.signed(update_multiplier(
-                    &SHARES,
-                    &k.mint,
-                    &k.signer,
-                    &[],
-                    next,
-                    0,
-                )?)?;
-                if share_mint(&self.accounts[2], k.signer, true)? != (snapshot.supply, next) {
-                    return Err(Error::InvalidAccount.into());
-                }
-            }
             Status::Active
         };
         v.last = snapshot;
         msg!(
-            "Rebased vault={} slot={} unrefined={} refined={} backing={} supply={} status={:?}",
+            "Synced vault={} slot={} unrefined={} refined={} backing={} supply={} status={:?}",
             k.vault,
             self.slot,
             snapshot.unrefined,
@@ -52,7 +35,6 @@ impl Context<'_, '_> {
             snapshot.supply,
             v.status
         );
-        Ok(())
     }
 
     pub(super) fn sync(&self, v: &mut Vault) -> ProgramResult {
@@ -60,9 +42,10 @@ impl Context<'_, '_> {
             return Err(Error::WrongPhase.into());
         }
         let a = self.accounts;
-        let (supply, scale) = share_mint(&a[2], self.keys.signer, true)?;
+        let supply = share_supply(&a[2], self.keys.signer, true)?;
         let current = snapshot(self.slot, &a[3], &a[4], &self.keys.signer, supply)?;
-        self.rebase(v, current, scale)
+        self.record_snapshot(v, current);
+        Ok(())
     }
 
     pub(super) fn redeem(&self, v: &mut Vault, request: Redemption) -> ProgramResult {
@@ -71,7 +54,7 @@ impl Context<'_, '_> {
         }
         let a = self.accounts;
         let k = &self.keys;
-        let [_, _, mint, owner, source, recipient, _, board, miner, ore_token, holding, treasury, treasury_ata, _, _, _, _] =
+        let [_, _, mint, owner, source, recipient, board, miner, ore_token, holding, treasury, treasury_ata, ..] =
             a
         else {
             return Err(ProgramError::NotEnoughAccountKeys);
@@ -79,9 +62,9 @@ impl Context<'_, '_> {
         ore::<Board>(board)?;
         ore_mint(ore_token)?;
         ore_balance(treasury_ata, &TREASURY_ADDRESS)?;
-        let (supply, _) = share_mint(mint, k.signer, true)?;
+        let supply = share_supply(mint, k.signer, true)?;
         let live = snapshot(self.slot, miner, treasury, &k.signer, supply)?;
-        let balance = share_balance(source, &k.mint, owner.key)?;
+        let balance = token_balance(source, &k.mint, owner.key)?;
         let quote = live.check_burn(request, balance)?;
         let before = ore_balance(holding, &k.signer)?;
         let destination_before = ore_balance(recipient, owner.key)?;
@@ -98,7 +81,7 @@ impl Context<'_, '_> {
         }
         invoke(
             &burn_checked(
-                &SHARES,
+                &spl_token::ID,
                 source.key,
                 &k.mint,
                 owner.key,
@@ -108,7 +91,7 @@ impl Context<'_, '_> {
             )?,
             a,
         )?;
-        self.signed(spl_token::instruction::transfer_checked(
+        self.signed(transfer_checked(
             &spl_token::ID,
             holding.key,
             ore_token.key,
@@ -119,9 +102,9 @@ impl Context<'_, '_> {
             TOKEN_DECIMALS,
         )?)?;
 
-        let (remaining, scale) = share_mint(mint, k.signer, true)?;
+        let remaining = share_supply(mint, k.signer, true)?;
         if remaining != supply - quote.shares_in
-            || share_balance(source, &k.mint, owner.key)? != balance - quote.shares_in
+            || token_balance(source, &k.mint, owner.key)? != balance - quote.shares_in
             || ore_balance(holding, &k.signer)? != before
             || ore_balance(recipient, owner.key)?.checked_sub(destination_before) != Some(paid)
         {
@@ -143,7 +126,7 @@ impl Context<'_, '_> {
             v.last = post;
             msg!("Closed vault={} slot={}", k.vault, self.slot);
         } else {
-            self.rebase(v, post, scale)?;
+            self.record_snapshot(v, post);
         }
         msg!(
             "Redeemed vault={} slot={} owner={} shares={} ore={} pre={} post={}",

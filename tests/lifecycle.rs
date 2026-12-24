@@ -14,9 +14,6 @@ use solana_sdk::{
     transaction::Transaction,
 };
 use spl_associated_token_account_client::instruction::create_associated_token_account;
-use spl_token_2022::extension::{
-    scaled_ui_amount::ScaledUiAmountConfig, BaseStateWithExtensions, StateWithExtensions,
-};
 use steel::{Discriminator, Numeric};
 use uore::{
     accounting::Redemption,
@@ -63,24 +60,25 @@ fn set_token<T: Pack>(vm: &mut LiteSVM, key: Pubkey, value: T) {
 }
 
 fn token(vm: &LiteSVM, key: Pubkey) -> spl_token::state::Account {
-    spl_token::state::Account::unpack(&vm.get_account(&key).unwrap().data).unwrap()
+    let a = vm.get_account(&key).unwrap();
+    assert_eq!(a.owner, spl_token::ID);
+    spl_token::state::Account::unpack(&a.data).unwrap()
 }
 
-fn mint(vm: &LiteSVM, k: &Addresses) -> (u64, f64) {
+fn supply(vm: &LiteSVM, k: &Addresses) -> u64 {
     let a = vm.get_account(&k.mint).unwrap();
-    let m = StateWithExtensions::<spl_token_2022::state::Mint>::unpack(&a.data).unwrap();
-    assert!(m.base.mint_authority.is_none() && m.base.freeze_authority.is_none());
-    let scale = m.get_extension::<ScaledUiAmountConfig>().unwrap();
-    assert_eq!(Option::<Pubkey>::from(scale.authority), Some(k.signer));
-    (m.base.supply, scale.multiplier.into())
+    assert_eq!(a.owner, spl_token::ID);
+    assert_eq!(a.data.len(), spl_token::state::Mint::LEN);
+    let m = spl_token::state::Mint::unpack(&a.data).unwrap();
+    assert!(m.mint_authority.is_none() && m.freeze_authority.is_none());
+    assert_eq!(m.decimals, TOKEN_DECIMALS);
+    m.supply
 }
 
 fn shares(vm: &LiteSVM, k: &Addresses, wallet: Pubkey) -> u64 {
-    let a = vm.get_account(&k.shares(wallet)).unwrap();
-    StateWithExtensions::<spl_token_2022::state::Account>::unpack(&a.data)
-        .unwrap()
-        .base
-        .amount
+    let a = token(vm, k.shares(wallet));
+    assert_eq!((a.mint, a.owner), (k.mint, wallet));
+    a.amount
 }
 
 fn vault(vm: &LiteSVM, k: &Addresses) -> Vault {
@@ -114,12 +112,13 @@ fn run(vm: &mut LiteSVM, payer: &Keypair, ix: Instruction) {
     }
 }
 
+const UORE_SO: &str = "target/deploy/uore.so";
+
 fn setup() -> (LiteSVM, Addresses, Keypair) {
     let mut vm = LiteSVM::new();
     let user = Keypair::new();
     let k = Addresses::new(PROGRAM);
-    vm.add_program_from_file(PROGRAM, "target/deploy/uore.so")
-        .unwrap();
+    vm.add_program_from_file(PROGRAM, UORE_SO).unwrap();
     vm.add_program_from_file(
         ore_api::ID,
         std::env::var("ORE_SO").expect("use scripts/test-sbf.sh"),
@@ -185,11 +184,11 @@ fn setup() -> (LiteSVM, Addresses, Keypair) {
 }
 
 fn atas(vm: &mut LiteSVM, k: &Addresses, user: &Keypair) {
-    for (mint, program) in [(k.mint, spl_token_2022::ID), (MINT_ADDRESS, spl_token::ID)] {
+    for mint in [k.mint, MINT_ADDRESS] {
         run(
             vm,
             user,
-            create_associated_token_account(&user.pubkey(), &user.pubkey(), &mint, &program),
+            create_associated_token_account(&user.pubkey(), &user.pubkey(), &mint, &spl_token::ID),
         );
     }
 }
@@ -238,7 +237,7 @@ fn active() -> (LiteSVM, Addresses, Keypair) {
     finish_round(&mut vm, &k, &user, 1_000);
     vm.warp_to_slot(MINING_END);
     run(&mut vm, &user, k.instruction(Settle, None).unwrap());
-    assert_eq!(mint(&vm, &k), (900, 1.0));
+    assert_eq!(supply(&vm, &k), 900);
     assert_eq!(shares(&vm, &k, k.signer), 900);
     atas(&mut vm, &k, &user);
     run(&mut vm, &user, k.instruction(Collect, wallet).unwrap());
@@ -268,9 +267,26 @@ fn rewards_partial_exit_and_closure() {
     let mut dust = token(&vm, k.ore(k.signer));
     dust.amount = 17;
     set_token(&mut vm, k.ore(k.signer), dust);
+    let original_mint = vm.get_account(&k.mint);
+    let original_wallet = vm.get_account(&k.shares(owner));
+    let sync = k.instruction(Sync, None).unwrap();
+    assert_eq!(
+        sync.accounts
+            .iter()
+            .filter(|m| m.is_writable)
+            .map(|m| m.pubkey)
+            .collect::<Vec<_>>(),
+        vec![k.vault]
+    );
+    assert!(!sync.accounts.iter().any(|m| m.pubkey == spl_token::ID));
+    assert_eq!(vault(&vm, &k).last.backing, 900);
     for _ in 0..2 {
-        run(&mut vm, &user, k.instruction(Sync, None).unwrap());
-        assert_eq!(mint(&vm, &k), (900, 1300.0 / 900.0));
+        run(&mut vm, &user, sync.clone());
+        assert_eq!(vm.get_account(&k.mint), original_mint);
+        assert_eq!(vm.get_account(&k.shares(owner)), original_wallet);
+        let snapshot = vault(&vm, &k).last;
+        assert_eq!((snapshot.backing, snapshot.supply), (1300, 900));
+        assert_eq!(snapshot.entitlement(90).unwrap(), 130);
         assert_eq!(shares(&vm, &k, owner), 900);
     }
     run(
@@ -286,14 +302,15 @@ fn rewards_partial_exit_and_closure() {
         (v.last.unrefined, v.last.refined, v.last.pending),
         (900, 364, 4)
     );
-    assert_eq!(mint(&vm, &k), (810, 1174.0 / 810.0));
+    assert_eq!(supply(&vm, &k), 810);
+    assert_eq!(v.last.backing, 1174);
     run(
         &mut vm,
         &user,
         k.instruction(exit(10_000, 810, 1174), Some(owner)).unwrap(),
     );
     assert_eq!(token(&vm, k.ore(owner)).amount, 1304);
-    assert_eq!(mint(&vm, &k).0, 0);
+    assert_eq!(supply(&vm, &k), 0);
     assert_eq!(vault(&vm, &k).status, Status::Closed);
     assert!(send(&mut vm, &user, k.instruction(Settle, None).unwrap()).is_err());
 }
@@ -319,7 +336,7 @@ fn failed_funding_refunds_once_without_a_token_account() {
     run(&mut vm, &user, k.instruction(Settle, None).unwrap());
     assert_eq!(vault(&vm, &k).refund_pool, MINIMUM - 1);
     assert_eq!(vault(&vm, &k).status, Status::Closed);
-    assert_eq!(mint(&vm, &k).0, 0);
+    assert_eq!(supply(&vm, &k), 0);
     run(&mut vm, &user, k.instruction(Collect, wallet).unwrap());
     assert_eq!(vm.get_balance(&k.signer).unwrap(), start);
     assert!(send(&mut vm, &user, k.instruction(Collect, wallet).unwrap()).is_err());
@@ -380,8 +397,8 @@ fn two_receipts_late_collection_and_external_transfer() {
     run(
         &mut vm,
         &second,
-        spl_token_2022::instruction::transfer_checked(
-            &spl_token_2022::ID,
+        spl_token::instruction::transfer_checked(
+            &spl_token::ID,
             &k.shares(second.pubkey()),
             &k.mint,
             &k.shares(first.pubkey()),
@@ -445,14 +462,14 @@ fn cap_includes_miner_costs_and_stalled_round_blocks_settlement() {
 
 #[test]
 #[ignore = "requires SBF builds"]
-fn stale_display_and_direct_burn_quarantine() {
+fn direct_burn_updates_per_share_backing_and_quarantines_zero_supply() {
     let (mut vm, k, user) = active();
     for amount in [90, 810] {
         run(
             &mut vm,
             &user,
-            spl_token_2022::instruction::burn_checked(
-                &spl_token_2022::ID,
+            spl_token::instruction::burn_checked(
+                &spl_token::ID,
                 &k.shares(user.pubkey()),
                 &k.mint,
                 &user.pubkey(),
@@ -463,9 +480,11 @@ fn stale_display_and_direct_burn_quarantine() {
             .unwrap(),
         );
         if amount == 90 {
-            assert_eq!(mint(&vm, &k), (810, 1.0));
+            assert_eq!(supply(&vm, &k), 810);
             run(&mut vm, &user, k.instruction(Sync, None).unwrap());
-            assert_eq!(mint(&vm, &k), (810, 900.0 / 810.0));
+            let last = vault(&vm, &k).last;
+            assert_eq!((last.supply, last.backing), (810, 900));
+            assert_eq!(last.entitlement(81).unwrap(), 90);
         }
     }
     run(&mut vm, &user, k.instruction(Sync, None).unwrap());
@@ -486,7 +505,7 @@ fn authority_substitution_and_malformed_accounts_fail_closed() {
     let original = k
         .instruction(exit(1_000, 90, 90), Some(user.pubkey()))
         .unwrap();
-    for index in [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+    for index in (0..original.accounts.len()).filter(|i| *i != 3) {
         let mut ix = original.clone();
         ix.accounts[index].pubkey = Pubkey::new_unique();
         assert!(send(&mut vm, &user, ix).is_err(), "account {index}");
@@ -510,13 +529,12 @@ fn authority_substitution_and_malformed_accounts_fail_closed() {
         vm.set_account(TREASURY_ADDRESS, fake).unwrap();
         assert!(send(&mut vm, &user, k.instruction(Sync, None).unwrap()).is_err());
     }
-    assert_eq!(mint(&vm, &k), (900, 1.0));
+    assert_eq!(supply(&vm, &k), 900);
 }
 
 #[test]
 #[ignore = "requires SBF builds"]
 fn failed_cpis_and_slippage_leave_assets_unchanged() {
-    use spl_token_2022::extension::StateWithExtensionsMut;
     let (base, k, user) = active();
     let owner = user.pubkey();
     let protected = [
@@ -544,13 +562,9 @@ fn failed_cpis_and_slippage_leave_assets_unchanged() {
                 "Claiming"
             }
             "burn" => {
-                let mut a = vm.get_account(&k.shares(owner)).unwrap();
-                let mut token =
-                    StateWithExtensionsMut::<spl_token_2022::state::Account>::unpack(&mut a.data)
-                        .unwrap();
-                token.base.state = spl_token_2022::state::AccountState::Frozen;
-                token.pack_base();
-                vm.set_account(k.shares(owner), a).unwrap();
+                let mut a = token(&vm, k.shares(owner));
+                a.state = spl_token::state::AccountState::Frozen;
+                set_token(&mut vm, k.shares(owner), a);
                 "BurnChecked"
             }
             _ => {
@@ -578,53 +592,29 @@ fn failed_cpis_and_slippage_leave_assets_unchanged() {
 
 #[test]
 #[ignore = "requires SBF builds"]
-fn multiplier_failure_rolls_back_burn_claim_and_payment() {
-    use solana_sdk::compute_budget::ComputeBudgetInstruction;
+fn sync_rejects_foreign_or_extended_share_mints() {
     let (mut vm, k, user) = active();
-    let owner = user.pubkey();
-    let exit = k.instruction(exit(1_000, 90, 90), Some(owner)).unwrap();
-    let transaction = |units| {
-        Transaction::new_signed_with_payer(
-            &[
-                ComputeBudgetInstruction::set_compute_unit_limit(units),
-                exit.clone(),
-            ],
-            Some(&owner),
-            &[&user],
-            vm.latest_blockhash(),
-        )
-    };
-    // Measure the last Token-2022 CPI, then exhaust the compute budget inside it.
-    let simulated = vm.simulate_transaction(transaction(200_000)).unwrap();
-    let logs = simulated.meta.logs;
-    let prefix = format!("Program {} consumed ", spl_token_2022::ID);
-    let usage = logs
-        .iter()
-        .rev()
-        .find_map(|l| l.strip_prefix(&prefix))
-        .unwrap();
-    let mut parts = usage.split_whitespace();
-    let used = parts.next().unwrap().parse::<u32>().unwrap();
-    let left = parts.nth(1).unwrap().parse::<u32>().unwrap();
-    let limited = transaction(200_000 - left + used - 1);
-    let protected = [
-        k.vault,
-        miner_pda(k.signer).0,
-        TREASURY_ADDRESS,
-        treasury_tokens_address(),
-        k.mint,
-        k.shares(owner),
-        k.ore(k.signer),
-        k.ore(owner),
-    ];
-    let prior = protected.map(|key| vm.get_account(&key));
-    let result = vm.send_transaction(limited).unwrap_err();
-    assert!(
-        result.meta.pretty_logs().contains("UpdateScale"),
-        "{}",
-        result.meta.pretty_logs()
-    );
-    assert_eq!(protected.map(|key| vm.get_account(&key)), prior);
+    let original = vm.get_account(&k.mint).unwrap();
+    let sync = k.instruction(Sync, None).unwrap();
+    let mut foreign = original.clone();
+    foreign.owner = solana_program::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+    let mut extended = original;
+    extended.data.extend_from_slice(&[0; 128]);
+    for wrong in [foreign, extended] {
+        vm.set_account(k.mint, wrong).unwrap();
+        let before = vault(&vm, &k);
+        let failure = send(&mut vm, &user, sync.clone()).unwrap_err();
+        assert_eq!(
+            failure.err,
+            solana_sdk::transaction::TransactionError::InstructionError(
+                0,
+                solana_program::instruction::InstructionError::Custom(
+                    uore::Error::InvalidAccount as u32
+                )
+            )
+        );
+        assert_eq!(vault(&vm, &k), before);
+    }
 }
 
 #[test]
@@ -656,12 +646,12 @@ fn expired_round_forfeits_rewards_then_settles() {
     let v = vault(&vm, &k);
     assert_eq!(v.status, Status::Closed);
     assert_eq!(v.refund_pool, MINIMUM - v.spent);
-    assert_eq!(mint(&vm, &k).0, 0);
+    assert_eq!(supply(&vm, &k), 0);
 }
 
 #[test]
 #[ignore = "requires SBF builds"]
-fn impairment_freezes_display_until_positive_backing_recovers() {
+fn impairment_blocks_redemption_without_changing_shares() {
     let (mut vm, k, user) = active();
     let miner = miner_pda(k.signer).0;
     let mut m = read::<Miner>(&vm, miner);
@@ -669,12 +659,14 @@ fn impairment_freezes_display_until_positive_backing_recovers() {
     m.ore_unrefined = 500;
     set_ore(&mut vm, miner, m);
     run(&mut vm, &user, k.instruction(Sync, None).unwrap());
-    assert_eq!(mint(&vm, &k), (900, 0.5));
+    assert_eq!(vault(&vm, &k).last.backing, 450);
+    assert_eq!(shares(&vm, &k, user.pubkey()), 900);
     m.ore_unrefined = 0;
     set_ore(&mut vm, miner, m);
     run(&mut vm, &user, k.instruction(Sync, None).unwrap());
     assert_eq!(vault(&vm, &k).status, Status::Impaired);
-    assert_eq!(mint(&vm, &k), (900, 0.5));
+    assert_eq!(vault(&vm, &k).last.backing, 0);
+    assert_eq!(shares(&vm, &k, user.pubkey()), 900);
     assert!(send(
         &mut vm,
         &user,
@@ -686,5 +678,8 @@ fn impairment_freezes_display_until_positive_backing_recovers() {
     set_ore(&mut vm, miner, m);
     run(&mut vm, &user, k.instruction(Sync, None).unwrap());
     assert_eq!(vault(&vm, &k).status, Status::Active);
-    assert_eq!(mint(&vm, &k), (900, 1.0));
+    assert_eq!(supply(&vm, &k), 900);
 }
+
+#[cfg(feature = "fork-tests")]
+mod fork;

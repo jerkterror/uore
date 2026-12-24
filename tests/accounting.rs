@@ -141,10 +141,10 @@ fn reject_inconsistent_and_overflowing_inputs() {
         Err(ProgramError::ArithmeticOverflow)
     );
     assert!(Snapshot::default().entitlement(0).is_err());
-    assert!(Snapshot::default().multiplier().is_none());
+    assert!(Snapshot::default().estimated_ore_per_share().is_none());
     let (m, t) = position(1, 0, 2);
     let impaired = Snapshot::read(0, &m, &t, 10).unwrap();
-    assert_eq!(impaired.multiplier(), None);
+    assert_eq!(impaired.estimated_ore_per_share(), None);
     assert_eq!(impaired.quote(10_000), Err(Error::Unavailable.into()));
 }
 

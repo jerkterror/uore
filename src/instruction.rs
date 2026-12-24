@@ -15,7 +15,6 @@ use spl_associated_token_account_client::{
     address::get_associated_token_address_with_program_id as ata, program::ID as ATA,
 };
 use spl_token::ID as TOKEN;
-use spl_token_2022::ID as SHARES;
 
 use crate::{
     accounting::Redemption,
@@ -67,7 +66,7 @@ impl Addresses {
     }
 
     pub fn shares(&self, owner: Pubkey) -> Pubkey {
-        ata(&owner, &self.mint, &SHARES)
+        ata(&owner, &self.mint, &TOKEN)
     }
 
     pub fn ore(&self, owner: Pubkey) -> Pubkey {
@@ -95,8 +94,14 @@ impl Addresses {
         let wallet = || wallet.ok_or(ProgramError::NotEnoughAccountKeys);
         let mut accounts = vec![
             writable(self.vault),
-            writable(self.signer),
-            writable(self.mint),
+            match action {
+                Action::Sync | Action::Settle => readonly(self.signer),
+                _ => writable(self.signer),
+            },
+            match action {
+                Action::Initialize | Action::Settle | Action::Redeem(_) => writable(self.mint),
+                _ => readonly(self.mint),
+            },
         ];
         match action {
             Action::Initialize => accounts.extend([
@@ -108,7 +113,6 @@ impl Addresses {
                 readonly(TREASURY_ADDRESS),
                 readonly(SYSTEM),
                 readonly(TOKEN),
-                readonly(SHARES),
                 readonly(ATA),
             ]),
             Action::Subscribe { .. } => accounts.extend([
@@ -125,28 +129,27 @@ impl Addresses {
                 readonly(miner_pda(self.signer).0),
                 readonly(TREASURY_ADDRESS),
                 writable(self.shares(self.signer)),
-                readonly(SHARES),
+                readonly(TOKEN),
             ]),
             Action::Collect => accounts.extend([
                 AccountMeta::new(wallet()?, true),
                 writable(self.receipt(wallet()?)),
                 writable(self.shares(self.signer)),
                 writable(self.shares(wallet()?)),
-                readonly(SHARES),
+                readonly(TOKEN),
                 readonly(SYSTEM),
             ]),
             Action::Sync => accounts.extend([
                 readonly(miner_pda(self.signer).0),
                 readonly(TREASURY_ADDRESS),
-                readonly(SHARES),
             ]),
             Action::Redeem(request) => {
                 accounts.extend([
                     AccountMeta::new_readonly(wallet()?, true),
                     writable(self.shares(wallet()?)),
                     writable(self.ore(wallet()?)),
-                    readonly(SHARES),
                 ]);
+                // ClaimORE already includes the SPL Token program used by both mints.
                 let claim = sdk::claim_ore(self.signer, request.bps.into());
                 accounts.extend(claim.accounts.into_iter().skip(1));
             }

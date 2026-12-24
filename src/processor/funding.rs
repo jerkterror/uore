@@ -2,23 +2,19 @@ use ore_api::{
     consts::TOKEN_DECIMALS,
     state::{Board, Config, Miner, Round, Treasury},
 };
+use solana_program::program_pack::Pack;
 use solana_program::{
     entrypoint::ProgramResult, msg, program::invoke_signed, program_error::ProgramError,
     pubkey::Pubkey, rent::Rent, sysvar::Sysvar,
 };
 use solana_system_interface::{instruction as system, program::ID as SYSTEM};
 use spl_associated_token_account_client::instruction::create_associated_token_account_idempotent;
-use spl_token_2022::{
-    extension::{scaled_ui_amount::instruction as scaled, ExtensionType},
-    instruction::initialize_mint2,
-    state::Mint,
-    ID as SHARES,
-};
+use spl_token::{instruction::initialize_mint2, state::Mint};
 
 use super::{invoke, write, Context};
 use crate::{
     state::*,
-    validation::{ore, ore_balance, ore_mint, share_balance, share_mint},
+    validation::{ore, ore_balance, ore_mint, share_supply, token_balance},
     Error,
 };
 
@@ -62,15 +58,9 @@ impl Context<'_, '_> {
             ..Vault::default()
         };
         self.create(0, &k.program, &[b"vault"], borsh::object_length(&vault)?)?;
-        let size =
-            ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::ScaledUiAmount])?;
-        self.create(2, &SHARES, &[b"mint"], size)?;
+        self.create(2, &spl_token::ID, &[b"mint"], Mint::LEN)?;
         invoke(
-            &scaled::initialize(&SHARES, &k.mint, Some(k.signer), 1.0)?,
-            a,
-        )?;
-        invoke(
-            &initialize_mint2(&SHARES, &k.mint, &k.signer, None, TOKEN_DECIMALS)?,
+            &initialize_mint2(&spl_token::ID, &k.mint, &k.signer, None, TOKEN_DECIMALS)?,
             a,
         )?;
         let rent = Rent::get()?
@@ -79,17 +69,19 @@ impl Context<'_, '_> {
         if rent > 0 {
             invoke(&system::transfer(a[3].key, &k.signer, rent), a)?;
         }
-        for (mint, token) in [
-            (k.mint, SHARES),
-            (ore_api::consts::MINT_ADDRESS, spl_token::ID),
-        ] {
+        for mint in [k.mint, ore_api::consts::MINT_ADDRESS] {
             invoke(
-                &create_associated_token_account_idempotent(a[3].key, &k.signer, &mint, &token),
+                &create_associated_token_account_idempotent(
+                    a[3].key,
+                    &k.signer,
+                    &mint,
+                    &spl_token::ID,
+                ),
                 a,
             )?;
         }
-        share_mint(&a[2], k.signer, false)?;
-        share_balance(&a[4], &k.mint, &k.signer)?;
+        share_supply(&a[2], k.signer, false)?;
+        token_balance(&a[4], &k.mint, &k.signer)?;
         ore_balance(&a[5], &k.signer)?;
         write(&a[0], &vault)
     }
@@ -107,7 +99,7 @@ impl Context<'_, '_> {
         }
         let a = self.accounts;
         let owner = a[3].key;
-        share_mint(&a[2], self.keys.signer, false)?;
+        share_supply(&a[2], self.keys.signer, false)?;
         let receipt = Receipt {
             start: v.contributions,
             end,

@@ -7,16 +7,13 @@ use solana_program::{
     entrypoint::ProgramResult, msg, program_error::ProgramError, rent::Rent, sysvar::Sysvar,
 };
 use solana_system_interface::{instruction as system, program::ID as SYSTEM};
-use spl_token_2022::{
-    instruction::{self as token, AuthorityType},
-    ID as SHARES,
-};
+use spl_token::instruction::{self as token, AuthorityType};
 
 use super::Context;
 use crate::{
     accounting::{allocation, Snapshot},
     state::*,
-    validation::{ore, share_balance, share_mint},
+    validation::{ore, share_supply, token_balance},
     Error,
 };
 
@@ -27,7 +24,7 @@ impl Context<'_, '_> {
         }
         let a = self.accounts;
         let k = &self.keys;
-        share_mint(&a[2], k.signer, false)?;
+        share_supply(&a[2], k.signer, false)?;
         if !a[3].data_is_empty() {
             return Err(Error::PendingRound.into());
         }
@@ -57,7 +54,7 @@ impl Context<'_, '_> {
         let supply = snapshot.backing;
         if supply > 0 {
             self.signed(token::mint_to_checked(
-                &SHARES,
+                &spl_token::ID,
                 &k.mint,
                 a[6].key,
                 &k.signer,
@@ -67,15 +64,15 @@ impl Context<'_, '_> {
             )?)?;
         }
         self.signed(token::set_authority(
-            &SHARES,
+            &spl_token::ID,
             &k.mint,
             None,
             AuthorityType::MintTokens,
             &k.signer,
             &[],
         )?)?;
-        if share_mint(&a[2], k.signer, true)? != (supply, 1.0)
-            || share_balance(&a[6], &k.mint, &k.signer)? != supply
+        if share_supply(&a[2], k.signer, true)? != supply
+            || token_balance(&a[6], &k.mint, &k.signer)? != supply
         {
             return Err(Error::InvalidAccount.into());
         }
@@ -116,9 +113,9 @@ impl Context<'_, '_> {
         let shares = payout(v.initial_supply)?;
         let lamports = payout(v.refund_pool)?;
         if shares > 0 {
-            share_balance(&a[6], &k.mint, owner.key)?;
+            token_balance(&a[6], &k.mint, owner.key)?;
             self.signed(token::transfer_checked(
-                &SHARES,
+                &spl_token::ID,
                 a[5].key,
                 &k.mint,
                 a[6].key,

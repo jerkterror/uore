@@ -6,13 +6,7 @@ use solana_program::{
     account_info::AccountInfo, entrypoint::ProgramResult, program_error::ProgramError,
     program_option::COption, program_pack::Pack, pubkey::Pubkey,
 };
-use spl_token_2022::{
-    extension::{
-        scaled_ui_amount::ScaledUiAmountConfig, BaseStateWithExtensions, ExtensionType,
-        StateWithExtensions,
-    },
-    state::{Account, Mint},
-};
+use spl_token::state::{Account, Mint};
 use steel::AccountDeserialize;
 
 use crate::{
@@ -40,7 +34,6 @@ pub fn validate(accounts: &[AccountInfo], keys: &Addresses, action: Action) -> P
             solana_system_interface::program::ID,
             ore_api::ID,
             spl_token::ID,
-            spl_token_2022::ID,
             spl_associated_token_account_client::program::ID,
         ]
         .contains(a.key)
@@ -77,74 +70,53 @@ pub fn snapshot(
     Snapshot::read(slot, &m, &ore::<Treasury>(treasury)?, supply)
 }
 
-pub fn share_mint(
-    info: &AccountInfo,
-    signer: Pubkey,
-    issued: bool,
-) -> Result<(u64, f64), ProgramError> {
-    let data = info.try_borrow_data()?;
-    let mint = StateWithExtensions::<Mint>::unpack(&data)?;
+fn checked_mint(info: &AccountInfo) -> Result<Mint, ProgramError> {
+    if info.owner != &spl_token::ID || info.data_len() != Mint::LEN {
+        return Err(Error::InvalidAccount.into());
+    }
+    let mint = Mint::unpack(&info.try_borrow_data()?)?;
+    if mint.decimals != TOKEN_DECIMALS {
+        return Err(Error::InvalidAccount.into());
+    }
+    Ok(mint)
+}
+
+/// The share mint has a single issuance window and no freeze authority.
+pub fn share_supply(info: &AccountInfo, signer: Pubkey, issued: bool) -> Result<u64, ProgramError> {
+    let mint = checked_mint(info)?;
     let expected_authority = if issued {
         COption::None
     } else {
         COption::Some(signer)
     };
-    if info.owner != &spl_token_2022::ID
-        || mint.base.decimals != TOKEN_DECIMALS
-        || mint.base.freeze_authority.is_some()
-        || mint.base.mint_authority != expected_authority
-        || (!issued && mint.base.supply != 0)
-        || mint.get_extension_types()? != [ExtensionType::ScaledUiAmount]
+    if mint.freeze_authority.is_some()
+        || mint.mint_authority != expected_authority
+        || (!issued && mint.supply != 0)
     {
         return Err(Error::InvalidAccount.into());
     }
-    let config = mint.get_extension::<ScaledUiAmountConfig>()?;
-    let scale = f64::from(config.multiplier);
-    if Option::<Pubkey>::from(config.authority) != Some(signer)
-        || !scale.is_normal()
-        || scale <= 0.0
-        || scale != f64::from(config.new_multiplier)
-        || i64::from(config.new_multiplier_effective_timestamp) != 0
-    {
-        return Err(Error::InvalidAccount.into());
-    }
-    Ok((mint.base.supply, scale))
+    Ok(mint.supply)
 }
 
-pub fn share_balance(
+pub fn token_balance(
     info: &AccountInfo,
     mint: &Pubkey,
     owner: &Pubkey,
 ) -> Result<u64, ProgramError> {
-    let data = info.try_borrow_data()?;
-    let account = StateWithExtensions::<Account>::unpack(&data)?;
-    if info.owner != &spl_token_2022::ID
-        || &account.base.owner != owner
-        || &account.base.mint != mint
-        || account
-            .get_extension_types()?
-            .iter()
-            .any(|t| *t != ExtensionType::ImmutableOwner)
-    {
+    if info.owner != &spl_token::ID || info.data_len() != Account::LEN {
         return Err(Error::InvalidAccount.into());
     }
-    Ok(account.base.amount)
+    let account = Account::unpack(&info.try_borrow_data()?)?;
+    if &account.owner != owner || &account.mint != mint {
+        return Err(Error::InvalidAccount.into());
+    }
+    Ok(account.amount)
 }
 
 pub fn ore_mint(info: &AccountInfo) -> ProgramResult {
-    if info.owner != &spl_token::ID
-        || spl_token::state::Mint::unpack(&info.try_borrow_data()?)?.decimals != TOKEN_DECIMALS
-    {
-        return Err(Error::InvalidAccount.into());
-    }
-    Ok(())
+    checked_mint(info).map(|_| ())
 }
 
 pub fn ore_balance(info: &AccountInfo, owner: &Pubkey) -> Result<u64, ProgramError> {
-    let a = spl_token::state::Account::unpack(&info.try_borrow_data()?)?;
-    if info.owner != &spl_token::ID || &a.owner != owner || a.mint != ore_api::consts::MINT_ADDRESS
-    {
-        return Err(Error::InvalidAccount.into());
-    }
-    Ok(a.amount)
+    token_balance(info, &ore_api::consts::MINT_ADDRESS, owner)
 }

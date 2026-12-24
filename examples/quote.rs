@@ -33,11 +33,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "slot={} unrefined={} refined={} pending={} backing={} raw_supply={}",
         s.slot, s.unrefined, s.refined, s.pending, s.backing, s.supply
     );
-    let Some(scale) = s.multiplier() else {
+    let Some(rate) = s.estimated_ore_per_share() else {
         return Err("no positive backing or supply, settlement unavailable".into());
     };
     println!(
-        "raw_held={held} estimated_ore={} display_multiplier={scale:.12}",
+        "raw_held={held} estimated_ore={} estimated_ore_per_share={rate:.12}",
         s.entitlement(held)?
     );
     let q = s.quote(bps.parse()?)?;
