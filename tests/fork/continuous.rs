@@ -18,7 +18,8 @@ fn batch(vm: &LiteSVM, k: &Addresses, id: u64) -> Batch {
 
 fn mint_supply(vm: &LiteSVM, k: &Addresses) -> u64 {
     let mint = spl_token::state::Mint::unpack(&vm.get_account(&k.mint).unwrap().data).unwrap();
-    assert_eq!(mint.mint_authority, Some(k.signer).into());
+    assert_ne!(k.issuer, k.signer);
+    assert_eq!(mint.mint_authority, Some(k.issuer).into());
     assert!(mint.freeze_authority.is_none());
     mint.supply
 }
@@ -63,6 +64,68 @@ fn request(bps: u16) -> Action {
         min_ore_out: 1,
         expiry_slot: u64::MAX,
     })
+}
+
+// Run these checks at a valid, still-unsettled checkpoint. A successful
+// issuance on the unmodified fork provides the positive control.
+fn check_issuance_guards(vm: &LiteSVM, k: &Addresses, caller: &Keypair, round: u64) {
+    let final_ix = k.instruction(FinalizeRound { round }, None).unwrap();
+    let authority = final_ix.accounts.last().unwrap();
+    assert_eq!(authority.pubkey, k.issuer);
+    assert!(!authority.is_signer && !authority.is_writable);
+    for action in [
+        MineRound { round },
+        RecordCheckpoint { round },
+        Sync,
+        request(100),
+        CollectRound { round },
+        ClaimRoundSol { round },
+    ] {
+        let ix = k.instruction(action, Some(caller.pubkey())).unwrap();
+        assert!(ix.accounts.iter().all(|meta| meta.pubkey != k.issuer));
+    }
+    let reject = |mut fork: LiteSVM, ix, expected: uore::Error| {
+        let keys = [
+            k.vault,
+            k.signer,
+            k.mint,
+            k.batch(round),
+            k.shares(k.signer),
+        ];
+        let before = keys.map(|id| fork.get_account(&id));
+        let failure = send(&mut fork, caller, ix).unwrap_err();
+        assert_eq!(
+            failure.err,
+            solana_sdk::transaction::TransactionError::InstructionError(
+                0,
+                solana_program::instruction::InstructionError::Custom(expected as u32)
+            )
+        );
+        assert_eq!(before, keys.map(|id| fork.get_account(&id)));
+    };
+    for (index, key) in [(8, k.shares(caller.pubkey())), (10, caller.pubkey())] {
+        let mut changed = final_ix.clone();
+        changed.accounts[index].pubkey = key;
+        reject(vm.clone(), changed, uore::Error::InvalidAccount);
+    }
+    for (mint_authority, freeze_authority) in [
+        (Some(k.signer), None),
+        (None, None),
+        (Some(k.issuer), Some(caller.pubkey())),
+    ] {
+        let mut fork = vm.clone();
+        let mut mint =
+            spl_token::state::Mint::unpack(&fork.get_account(&k.mint).unwrap().data).unwrap();
+        mint.mint_authority = mint_authority.into();
+        mint.freeze_authority = freeze_authority.into();
+        set_token(&mut fork, k.mint, mint);
+        reject(fork, final_ix.clone(), uore::Error::InvalidAccount);
+    }
+    reject(
+        vm.clone(),
+        k.instruction(Settle, None).unwrap(),
+        uore::Error::WrongBuild,
+    );
 }
 
 #[test]
@@ -133,6 +196,7 @@ fn successive_issuance_and_live_exits() {
     let second = next_round(&mut vm, &k, &crank, first, seed1);
     run(&mut vm, &crank, checkpoint(one));
     assert!(send(&mut vm, &crank, ix(MineRound { round: two })).is_err());
+    check_issuance_guards(&vm, &k, &alice, one);
     run(&mut vm, &crank, ix(FinalizeRound { round: one }));
     let issued = mint_supply(&vm, &k);
     assert!(issued > 0);
@@ -334,6 +398,7 @@ fn successive_issuance_and_live_exits() {
     t.total_unrefined -= saved.won;
     let (old_net, _) = old.claim_ore(&vm.get_sysvar::<Clock>(), &mut t, 10_000);
     assert!(old_net > remaining.backing);
+    check_issuance_guards(&vm, &k, &alice, two);
     run(&mut vm, &crank, ix(FinalizeRound { round: two }));
     let b2 = batch(&vm, &k, two);
     assert!(b2.issued > 0);

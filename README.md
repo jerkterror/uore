@@ -20,7 +20,9 @@ The [fork test](tests/fork/continuous.rs) builds with `--features continuous` in
 
 One participant pairs some of their redemption proceeds with uORE in a local Raydium CPMM pool. The test checks reserves, LP balances and identical swap output across the second issuance and sync. In a separate run it withdraws all available liquidity, consolidates and redeems all wallet shares, then issues again with only Raydium's 100 raw uORE units outstanding. At that scale a few base units of rounding can visibly change the rate used for the next issuance.
 
-This build requires a new program ID and initializes only before slot 100. The vault PDA signer retains mint authority for subsequent rounds. There is no freeze authority or instruction to mint an arbitrary amount. The existing pilot, vault accounts and fixed-supply mint cannot be reused.
+This build requires a new program ID and initializes only before slot 100. A dedicated program-derived address (PDA) retains mint authority for subsequent rounds. It is separate from the signer that controls the miner. There is no freeze authority or instruction to mint an arbitrary amount. The existing pilot, earlier test mints and vault accounts cannot be reused. Rebuild clients for the additional read-only issuer in `FinalizeRound`.
+
+The continuous issuer signs only the checked SPL mint into share escrow in [round finalization](src/processor/rounds.rs). The program validates the checkpoint, live mint authority, supply and escrow balance. It verifies the resulting supply and escrow increases against the computed issuance. The issuer is absent from mining and redemption calls. Both PDAs are controlled by the same program, so upgrade control remains a trust assumption.
 
 ### One miner, one mint, separate SOL per round
 
@@ -54,6 +56,21 @@ An empty miner starts at one raw share per net ORE base unit. No award means no 
 The [redemption path](src/processor/active.rs) uses the same basis-point exits and holder protections in both builds. During mining, a successful exit also updates remaining old principal. A clean full exit permits a fresh issuance. Destroying all shares outside redemption can strand the miner. A pending batch can still recover available SOL through `RecordCheckpoint` and `ClaimRoundSol`.
 
 This pricing rule targets current net redemption value per share. It does not price future yield. Direct burns, tiny balances, an impaired position or an incompatible ORE upgrade can prevent fair issuance or delay exits. Independent review of these cases and the ongoing mint authority is required before considering a funded release.
+
+### Simulate long-term economics
+
+```sh
+mkdir -p target
+cargo run --locked --example economics > target/economics.csv
+```
+
+The [offline simulator](examples/economics.rs) starts empty and runs seven paths of 500,000 rounds. It uses the continuous admission function, ORE's reward and claim arithmetic, and integer supply checks. It samples every 5,000 rounds and at the first award. No wallet or network is needed.
+
+The steady path assumes 0.001745 ORE per round, 113,400 unrefined ORE held by other miners and 0.09072 ORE in external fees per round. Other paths vary the fees, stop awards after 100,000 rounds, group awards into bursts, or redeem 10% of the vault every 25,000 rounds. These are illustrative inputs. The model assumes timely settlement and constant outside principal. It excludes mining costs, price changes, trades, direct burns and missed checkpoints.
+
+Only unrefined ORE earns [additional refining rewards](https://github.com/regolith-labs/ore/blob/eb203d5bfe950058039bc1e5e7850b05074acd8a/api/src/state/miner.rs#L99-L114). The CSV field `fresh_reward_fraction` compares the next reward on newly issued shares with the reward on an equivalent unrefined award held separately. With a 10% fee, it is approximately 0.9 times unrefined principal divided by net backing. At 500,000 rounds the steady example has about 1.492 net ORE per uORE and 81.9% of fresh earning exposure. A holder who enters later still receives the same estimated immediate net value per contributed ORE, subject to rounding.
+
+To compare entry dates, divide 0.9 by the ORE per share at entry and multiply by the later ORE per share. A separate unrefined unit is worth 0.9 plus the change in `factor` under the same network conditions. The `minimum_shares` field tracks the smallest direct exit, which grows with total share supply.
 
 ## Run the fixed-issuance prototype
 

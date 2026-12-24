@@ -97,8 +97,8 @@ pub fn share_supply(info: &AccountInfo, signer: Pubkey, issued: bool) -> Result<
     Ok(supply)
 }
 
-pub fn continuous_supply(info: &AccountInfo, signer: Pubkey) -> Result<u64, ProgramError> {
-    checked_supply(info, COption::Some(signer))
+pub fn continuous_supply(info: &AccountInfo, issuer: Pubkey) -> Result<u64, ProgramError> {
+    checked_supply(info, COption::Some(issuer))
 }
 
 fn checked_supply(

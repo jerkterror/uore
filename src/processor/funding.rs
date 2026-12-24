@@ -62,10 +62,14 @@ impl Context<'_, '_> {
             terms,
             ..Vault::default()
         };
-        self.initialize_accounts(&vault)
+        self.initialize_accounts(&vault, self.keys.signer)
     }
 
-    pub(super) fn initialize_accounts<T: borsh::BorshSerialize>(&self, vault: &T) -> ProgramResult {
+    pub(super) fn initialize_accounts<T: borsh::BorshSerialize>(
+        &self,
+        vault: &T,
+        authority: Pubkey,
+    ) -> ProgramResult {
         let a = self.accounts;
         let k = &self.keys;
         ore_mint(&a[6])?;
@@ -74,7 +78,7 @@ impl Context<'_, '_> {
         self.create(0, &k.program, &[b"vault"], borsh::object_length(vault)?)?;
         self.create(2, &spl_token::ID, &[b"mint"], Mint::LEN)?;
         invoke(
-            &initialize_mint2(&spl_token::ID, &k.mint, &k.signer, None, TOKEN_DECIMALS)?,
+            &initialize_mint2(&spl_token::ID, &k.mint, &authority, None, TOKEN_DECIMALS)?,
             a,
         )?;
         let rent = Rent::get()?
@@ -94,7 +98,7 @@ impl Context<'_, '_> {
                 a,
             )?;
         }
-        share_supply(&a[2], k.signer, false)?;
+        share_supply(&a[2], authority, false)?;
         token_balance(&a[4], &k.mint, &k.signer)?;
         ore_balance(&a[5], &k.signer)?;
         write(&a[0], vault)

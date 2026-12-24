@@ -6,7 +6,8 @@ use ore_api::{
     state::{Board, Config, Miner, Round, Treasury},
 };
 use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, msg, program_error::ProgramError,
+    account_info::AccountInfo, entrypoint::ProgramResult, msg, program::invoke_signed,
+    program_error::ProgramError,
 };
 use solana_system_interface::{instruction as system, program::ID as SYSTEM};
 use spl_token::instruction as token;
@@ -68,10 +69,13 @@ impl Context<'_, '_> {
             if self.slot >= FUNDING_END {
                 return Err(Error::WrongPhase.into());
             }
-            return self.initialize_accounts(&Pool {
-                signer_bump: k.bump,
-                ..Pool::default()
-            });
+            return self.initialize_accounts(
+                &Pool {
+                    signer_bump: k.bump,
+                    ..Pool::default()
+                },
+                k.issuer,
+            );
         }
         let mut pool: Pool = self.load(0)?;
         if pool.signer_bump != k.bump {
@@ -155,7 +159,7 @@ impl Context<'_, '_> {
                     return Err(Error::InvalidAccount.into());
                 }
                 pool.check_live(&m)?;
-                let supply = continuous_supply(&a[2], k.signer)?;
+                let supply = continuous_supply(&a[2], k.issuer)?;
                 pool.observe(Snapshot::read(
                     self.slot,
                     &m,
@@ -192,7 +196,7 @@ impl Context<'_, '_> {
         {
             return Err(Error::WrongPhase.into());
         }
-        if continuous_supply(&a[2], k.signer)? == 0 && pool.last.supply != 0 {
+        if continuous_supply(&a[2], k.issuer)? == 0 && pool.last.supply != 0 {
             return Err(Error::Unavailable.into());
         }
         let owner = a[3].key;
@@ -273,7 +277,7 @@ impl Context<'_, '_> {
         }
         ore::<Config>(&a[5])?;
         let treasury = ore::<Treasury>(&a[8])?;
-        let supply = continuous_supply(&a[2], k.signer)?;
+        let supply = continuous_supply(&a[2], k.issuer)?;
         if pool.settled_round == 0 {
             if !a[6].data_is_empty() || supply != 0 {
                 return Err(Error::InvalidAccount.into());
@@ -323,7 +327,7 @@ impl Context<'_, '_> {
     fn issue(&self, pool: &mut Pool, b: &mut Batch, m: &Miner) -> ProgramResult {
         let a = &self.accounts;
         let k = &self.keys;
-        let supply = continuous_supply(&a[2], k.signer)?;
+        let supply = continuous_supply(&a[2], k.issuer)?;
         let result = admission(
             self.slot,
             pool.last.unrefined,
@@ -339,17 +343,24 @@ impl Context<'_, '_> {
             msg!("Below minimum issuance round={} won={}", b.round, b.won);
         }
         if result.issued > 0 {
-            self.signed(token::mint_to_checked(
+            // This is the issuer's only signing site. Keep its authority
+            // out of every ORE CPI and pass only these accounts to SPL.
+            let mint = token::mint_to_checked(
                 &spl_token::ID,
                 &k.mint,
-                a[8].key,
-                &k.signer,
+                &k.shares(k.signer),
+                &k.issuer,
                 &[],
                 result.issued,
                 TOKEN_DECIMALS,
-            )?)?;
+            )?;
+            invoke_signed(
+                &mint,
+                &[a[2].clone(), a[8].clone(), a[10].clone(), a[9].clone()],
+                &[&[b"issuer", k.mint.as_ref(), &[k.issuer_bump]]],
+            )?;
         }
-        if continuous_supply(&a[2], k.signer)? != result.after.supply
+        if continuous_supply(&a[2], k.issuer)? != result.after.supply
             || token_balance(&a[8], &k.mint, &k.signer)?.checked_sub(before) != Some(result.issued)
         {
             return Err(Error::InvalidAccount.into());

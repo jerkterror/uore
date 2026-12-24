@@ -80,7 +80,7 @@ impl Context<'_, '_> {
         ore_mint(ore_token)?;
         ore_balance(treasury_ata, &TREASURY_ADDRESS)?;
         let read_supply = || match pool {
-            Some(_) => continuous_supply(mint, k.signer),
+            Some(_) => continuous_supply(mint, k.issuer),
             None => share_supply(mint, k.signer, true),
         };
         let supply = read_supply()?;

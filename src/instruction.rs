@@ -48,6 +48,9 @@ pub struct Addresses {
     pub signer: Pubkey,
     pub bump: u8,
     pub mint: Pubkey,
+    /// Signs only the continuous build's checked SPL issuance.
+    pub issuer: Pubkey,
+    pub issuer_bump: u8,
 }
 
 fn writable(key: Pubkey) -> AccountMeta {
@@ -62,8 +65,12 @@ impl Addresses {
         let vault = Pubkey::find_program_address(&[b"vault"], &program).0;
         let (signer, bump) = Pubkey::find_program_address(&[b"signer", vault.as_ref()], &program);
         let mint = Pubkey::find_program_address(&[b"mint"], &program).0;
+        let (issuer, issuer_bump) =
+            Pubkey::find_program_address(&[b"issuer", mint.as_ref()], &program);
         Self {
             program,
+            issuer,
+            issuer_bump,
             vault,
             signer,
             bump,
@@ -176,6 +183,7 @@ impl Addresses {
                         readonly(TREASURY_ADDRESS),
                         writable(self.shares(self.signer)),
                         readonly(TOKEN),
+                        readonly(self.issuer),
                     ]);
                 }
             }
