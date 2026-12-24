@@ -1,5 +1,6 @@
 mod active;
 mod funding;
+mod rounds;
 mod settlement;
 
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -55,6 +56,9 @@ pub fn process_instruction(
         accounts,
         slot: Clock::get()?.slot,
     };
+    if cfg!(feature = "continuous") {
+        return ctx.continuous(action);
+    }
     let state = &accounts[0];
     if action == Action::Initialize {
         return ctx.initialize();
@@ -75,6 +79,7 @@ pub fn process_instruction(
         Action::ClaimSol => ctx.claim_sol(&mut vault)?,
         Action::Sync => ctx.sync(&mut vault)?,
         Action::Redeem(request) => ctx.redeem(&mut vault, request)?,
+        _ => return Err(Error::WrongBuild.into()),
     }
     write(state, &vault)
 }

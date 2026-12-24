@@ -3,6 +3,7 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use solana_program::{clock::Clock, pubkey};
+mod continuous;
 mod raydium;
 mod reset;
 use raydium::{Pool, CONFIG, CPMM, FEE};

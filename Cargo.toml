@@ -13,6 +13,8 @@ no-entrypoint = []
 classic-shares = []
 # Local rehearsal of a single-sponsor, single-round series.
 pilot = []
+# Separate, local-only processor for sequential mining into one mint.
+continuous = []
 # Only the explicit fork runners need the captured mainnet accounts.
 fork-tests = []
 

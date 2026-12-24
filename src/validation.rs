@@ -83,16 +83,30 @@ fn checked_mint(info: &AccountInfo) -> Result<Mint, ProgramError> {
 
 /// The share mint has a single issuance window and no freeze authority.
 pub fn share_supply(info: &AccountInfo, signer: Pubkey, issued: bool) -> Result<u64, ProgramError> {
+    let supply = checked_supply(
+        info,
+        if issued {
+            COption::None
+        } else {
+            COption::Some(signer)
+        },
+    )?;
+    if !issued && supply != 0 {
+        return Err(Error::InvalidAccount.into());
+    }
+    Ok(supply)
+}
+
+pub fn continuous_supply(info: &AccountInfo, signer: Pubkey) -> Result<u64, ProgramError> {
+    checked_supply(info, COption::Some(signer))
+}
+
+fn checked_supply(
+    info: &AccountInfo,
+    expected_authority: COption<Pubkey>,
+) -> Result<u64, ProgramError> {
     let mint = checked_mint(info)?;
-    let expected_authority = if issued {
-        COption::None
-    } else {
-        COption::Some(signer)
-    };
-    if mint.freeze_authority.is_some()
-        || mint.mint_authority != expected_authority
-        || (!issued && mint.supply != 0)
-    {
+    if mint.freeze_authority.is_some() || mint.mint_authority != expected_authority {
         return Err(Error::InvalidAccount.into());
     }
     Ok(mint.supply)

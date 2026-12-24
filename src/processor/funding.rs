@@ -20,7 +20,13 @@ use crate::{
 
 impl Context<'_, '_> {
     /// Top up, allocate and assign separately so a pre-funded PDA still works.
-    fn create(&self, index: usize, owner: &Pubkey, seeds: &[&[u8]], size: usize) -> ProgramResult {
+    pub(super) fn create(
+        &self,
+        index: usize,
+        owner: &Pubkey,
+        seeds: &[&[u8]],
+        size: usize,
+    ) -> ProgramResult {
         let info = &self.accounts[index];
         let payer = self.accounts[3].key;
         let (address, bump) = Pubkey::find_program_address(seeds, &self.keys.program);
@@ -46,21 +52,26 @@ impl Context<'_, '_> {
 
     pub(super) fn initialize(&self) -> ProgramResult {
         let a = self.accounts;
-        let k = &self.keys;
         let terms = Terms::new(self.slot)?;
         terms.check_sponsor(a[3].key)?;
         if self.slot >= terms.funding_end {
             return Err(Error::WrongPhase.into());
         }
-        ore_mint(&a[6])?;
-        ore::<Board>(&a[7])?;
-        ore::<Treasury>(&a[8])?;
         let vault = Vault {
-            signer_bump: k.bump,
+            signer_bump: self.keys.bump,
             terms,
             ..Vault::default()
         };
-        self.create(0, &k.program, &[b"vault"], borsh::object_length(&vault)?)?;
+        self.initialize_accounts(&vault)
+    }
+
+    pub(super) fn initialize_accounts<T: borsh::BorshSerialize>(&self, vault: &T) -> ProgramResult {
+        let a = self.accounts;
+        let k = &self.keys;
+        ore_mint(&a[6])?;
+        ore::<Board>(&a[7])?;
+        ore::<Treasury>(&a[8])?;
+        self.create(0, &k.program, &[b"vault"], borsh::object_length(vault)?)?;
         self.create(2, &spl_token::ID, &[b"mint"], Mint::LEN)?;
         invoke(
             &initialize_mint2(&spl_token::ID, &k.mint, &k.signer, None, TOKEN_DECIMALS)?,
@@ -86,7 +97,7 @@ impl Context<'_, '_> {
         share_supply(&a[2], k.signer, false)?;
         token_balance(&a[4], &k.mint, &k.signer)?;
         ore_balance(&a[5], &k.signer)?;
-        write(&a[0], &vault)
+        write(&a[0], vault)
     }
 
     pub(super) fn subscribe(&self, v: &mut Vault, lamports: u64) -> ProgramResult {
@@ -139,7 +150,7 @@ impl Context<'_, '_> {
             return Err(Error::WrongPhase.into());
         }
         let a = self.accounts;
-        let [_, signer, _, automation, board, config, miner, round_info, treasury, _, _] = a else {
+        let [_, _, _, automation, board, config, miner, round_info, treasury, _, _] = a else {
             return Err(ProgramError::NotEnoughAccountKeys);
         };
         let board = ore::<Board>(board)?;
@@ -166,20 +177,29 @@ impl Context<'_, '_> {
                 return Err(Error::PendingRound.into());
             }
         }
+        let debit = self.mine(round)?;
+        v.spent = v
+            .spent
+            .checked_add(debit)
+            .ok_or(ProgramError::ArithmeticOverflow)?;
+        if v.spent > v.terms.spend_cap() || v.spent > v.contributions {
+            return Err(Error::SpendLimit.into());
+        }
+        v.last_round = round;
+        Ok(())
+    }
+
+    pub(super) fn mine(&self, round: u64) -> Result<u64, ProgramError> {
+        let signer = &self.accounts[1];
         let before = signer.lamports();
         self.signed(self.keys.deploy(round))?;
         let debit = before
             .checked_sub(signer.lamports())
             .ok_or(Error::SpendLimit)?;
-        v.spent = v
-            .spent
-            .checked_add(debit)
-            .ok_or(ProgramError::ArithmeticOverflow)?;
-        // Enforce the actual debit including rent and checkpoint top-ups.
-        if v.spent > v.terms.spend_cap() || v.spent > v.contributions || debit == 0 {
+        if debit == 0 {
             return Err(Error::SpendLimit.into());
         }
-        let m = ore::<Miner>(miner)?;
+        let m = ore::<Miner>(&self.accounts[6])?;
         if m.authority != self.keys.signer
             || m.round_id != round
             || m.auto_return != 1
@@ -187,7 +207,6 @@ impl Context<'_, '_> {
         {
             return Err(Error::InconsistentOre.into());
         }
-        v.last_round = round;
         msg!(
             "Deployed vault={} slot={} round={} lamports={}",
             self.keys.vault,
@@ -195,6 +214,6 @@ impl Context<'_, '_> {
             round,
             debit
         );
-        Ok(())
+        Ok(debit)
     }
 }

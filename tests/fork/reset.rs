@@ -34,7 +34,7 @@ fn build_pilot(sponsor: Option<Pubkey>) {
         .success());
 }
 
-fn open_round(vm: &mut LiteSVM, caller: &Keypair, slot: u64) -> Board {
+pub(super) fn open_round(vm: &mut LiteSVM, caller: &Keypair, slot: u64, seed: [u8; 32]) -> Board {
     // Start at a round boundary without touching a real miner's position.
     let mut board = read::<Board>(vm, BOARD_ADDRESS);
     board.start_slot = slot;
@@ -58,7 +58,7 @@ fn open_round(vm: &mut LiteSVM, caller: &Keypair, slot: u64) -> Board {
     var.provider = caller.pubkey();
     var.start_at = slot - 2;
     var.end_at = slot - 1;
-    var.seed = keccak::hash(&SEED).to_bytes();
+    var.seed = keccak::hash(&seed).to_bytes();
     var.value = [1; 32];
     var.slot_hash = [2; 32];
     var.samples = 10;
@@ -84,7 +84,7 @@ fn open_round(vm: &mut LiteSVM, caller: &Keypair, slot: u64) -> Board {
     open
 }
 
-fn reveal(vm: &mut LiteSVM, caller: &Keypair, end: u64) {
+pub(super) fn reveal(vm: &mut LiteSVM, caller: &Keypair, end: u64, seed: [u8; 32]) {
     vm.warp_to_slot(end + 1);
     vm.set_sysvar(&SlotHashes::new(&[(end, Hash::new_from_array([7; 32]))]));
     run(
@@ -95,14 +95,14 @@ fn reveal(vm: &mut LiteSVM, caller: &Keypair, end: u64) {
     run(
         vm,
         caller,
-        entropy_api::sdk::reveal(caller.pubkey(), VAR_ADDRESS, SEED),
+        entropy_api::sdk::reveal(caller.pubkey(), VAR_ADDRESS, seed),
     );
     let var = read::<Var>(vm, VAR_ADDRESS);
     assert_eq!(var.slot_hash, [7; 32]);
     assert_ne!(var.value, [0; 32]);
 }
 
-fn reset_round(
+pub(super) fn reset_round(
     vm: &mut LiteSVM,
     caller: &Keypair,
     k: &Addresses,
@@ -254,7 +254,7 @@ fn sponsor_pilot() {
     assert_eq!(vm.get_balance(&k.signer).unwrap(), rent + MINIMUM);
 
     vm.warp_to_slot(t.funding_end);
-    let board = open_round(&mut vm, &caller, t.funding_end);
+    let board = open_round(&mut vm, &caller, t.funding_end, SEED);
     let id = board.round_id;
     run(
         &mut vm,
@@ -264,7 +264,7 @@ fn sponsor_pilot() {
     let spent = vault(&vm, &k).spent;
     assert!(spent > 25_000_000 && spent <= PILOT_SPEND_CAP);
     assert_eq!(vm.get_balance(&k.signer).unwrap(), rent + MINIMUM - spent);
-    reveal(&mut vm, &caller, board.end_slot);
+    reveal(&mut vm, &caller, board.end_slot, SEED);
     let reset_at = board.end_slot
         + read::<Config>(&vm, CONFIG_ADDRESS)
             .protocol

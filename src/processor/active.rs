@@ -1,7 +1,7 @@
 use ore_api::{
     consts::{TOKEN_DECIMALS, TREASURY_ADDRESS},
     sdk,
-    state::Board,
+    state::{Board, Miner, Treasury},
 };
 use solana_program::{entrypoint::ProgramResult, msg, program_error::ProgramError};
 use spl_token::instruction::{burn_checked, transfer_checked};
@@ -9,6 +9,7 @@ use spl_token::instruction::{burn_checked, transfer_checked};
 use super::{invoke, Context};
 use crate::{
     accounting::{Redemption, Snapshot},
+    continuous::Pool,
     state::{Status, Vault},
     validation::*,
     Error,
@@ -52,6 +53,22 @@ impl Context<'_, '_> {
         if v.status != Status::Active {
             return Err(Error::WrongPhase.into());
         }
+        let post = self.execute_exit(request, None)?;
+        if post.supply == 0 {
+            v.status = Status::Closed;
+            v.last = post;
+            msg!("Closed vault={} slot={}", self.keys.vault, self.slot);
+        } else {
+            self.record_snapshot(v, post);
+        }
+        Ok(())
+    }
+
+    pub(super) fn execute_exit(
+        &self,
+        request: Redemption,
+        pool: Option<&Pool>,
+    ) -> Result<Snapshot, ProgramError> {
         let a = self.accounts;
         let k = &self.keys;
         let [_, _, mint, owner, source, recipient, board, miner, ore_token, holding, treasury, treasury_ata, ..] =
@@ -62,8 +79,27 @@ impl Context<'_, '_> {
         ore::<Board>(board)?;
         ore_mint(ore_token)?;
         ore_balance(treasury_ata, &TREASURY_ADDRESS)?;
-        let supply = share_supply(mint, k.signer, true)?;
-        let live = snapshot(self.slot, miner, treasury, &k.signer, supply)?;
+        let read_supply = || match pool {
+            Some(_) => continuous_supply(mint, k.signer),
+            None => share_supply(mint, k.signer, true),
+        };
+        let supply = read_supply()?;
+        let (live, round) = if let Some(pool) = pool {
+            let m = ore::<Miner>(miner)?;
+            if m.authority != k.signer {
+                return Err(Error::InvalidAccount.into());
+            }
+            pool.check_live(&m)?;
+            (
+                Snapshot::read(self.slot, &m, &ore::<Treasury>(treasury)?, supply)?,
+                Some((m.round_id, m.checkpoint_id)),
+            )
+        } else {
+            (
+                snapshot(self.slot, miner, treasury, &k.signer, supply)?,
+                None,
+            )
+        };
         let balance = token_balance(source, &k.mint, owner.key)?;
         let quote = live.check_burn(request, balance)?;
         let before = ore_balance(holding, &k.signer)?;
@@ -102,7 +138,7 @@ impl Context<'_, '_> {
             TOKEN_DECIMALS,
         )?)?;
 
-        let remaining = share_supply(mint, k.signer, true)?;
+        let remaining = read_supply()?;
         if remaining != supply - quote.shares_in
             || token_balance(source, &k.mint, owner.key)? != balance - quote.shares_in
             || ore_balance(holding, &k.signer)? != before
@@ -111,22 +147,26 @@ impl Context<'_, '_> {
             return Err(Error::UnsettledExit.into());
         }
         // The fee itself can increase the remaining miner's factor in this CPI.
-        let post = snapshot(self.slot, miner, treasury, &k.signer, remaining)?;
+        let post = if let Some(ids) = round {
+            let m = ore::<Miner>(miner)?;
+            if m.authority != k.signer
+                || (m.round_id, m.checkpoint_id) != ids
+                || m.sol_returned != 0
+            {
+                return Err(Error::InconsistentOre.into());
+            }
+            Snapshot::read(self.slot, &m, &ore::<Treasury>(treasury)?, remaining)?
+        } else {
+            snapshot(self.slot, miner, treasury, &k.signer, remaining)?
+        };
         if post.unrefined != live.unrefined - quote.unrefined
             || post.global_unrefined != live.global_unrefined - quote.unrefined
             || post.refined.checked_sub(post.pending) != Some(live.refined - quote.refined)
         {
             return Err(Error::InconsistentOre.into());
         }
-        if remaining == 0 {
-            if post.unrefined != 0 || post.refined != 0 {
-                return Err(Error::UnsettledExit.into());
-            }
-            v.status = Status::Closed;
-            v.last = post;
-            msg!("Closed vault={} slot={}", k.vault, self.slot);
-        } else {
-            self.record_snapshot(v, post);
+        if remaining == 0 && (post.unrefined != 0 || post.refined != 0) {
+            return Err(Error::UnsettledExit.into());
         }
         msg!(
             "Redeemed vault={} slot={} owner={} shares={} ore={} pre={} post={}",
@@ -138,6 +178,6 @@ impl Context<'_, '_> {
             supply,
             remaining
         );
-        Ok(())
+        Ok(post)
     }
 }

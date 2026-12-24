@@ -213,3 +213,86 @@ fn interim_sol_cannot_exceed_a_later_final_allocation() {
         assert!(a <= b && b <= final_amount && final_amount - b <= 1);
     }
 }
+
+#[test]
+fn continuous_entry_prices_only_the_new_mining_award() {
+    use ore_api::consts::ONE_ORE as unit;
+    use uore::continuous::admission;
+    // Existing 1,000 unrefined + 225 refined, 1,000 outstanding shares.
+    // A 1 ORE win buys 0.8 uORE at the old 1.125 ORE/share rate.
+    let (mut m, mut t) = position(1001 * unit, 225 * unit, 5000 * unit);
+    let q = admission(5, 1000 * unit, &m, &t, 1000 * unit).unwrap();
+    assert_eq!(
+        (q.old_backing, q.issued, q.won),
+        (1125 * unit, 8 * unit / 10, unit)
+    );
+    assert_eq!(q.after.backing, 1125 * unit + 9 * unit / 10);
+    // Delayed admission after the global reward factor moves. Both portions
+    // earn since checkpoint, and only the old portion earned before it.
+    t.rewards_factor = Numeric::from_fraction(1, 4);
+    t.total_refined = 1000 * unit;
+    let late = admission(9, 1000 * unit, &m, &t, 1000 * unit).unwrap();
+    assert_eq!(late.old_backing, 1375 * unit);
+    assert_eq!(late.after.backing - late.old_backing, unit * 115 / 100);
+    m.ore_unrefined = 1000 * unit;
+    let empty = admission(10, 1000 * unit, &m, &t, 1000 * unit).unwrap();
+    assert_eq!(empty.issued, 0);
+    assert_eq!(empty.old_backing, empty.after.backing);
+}
+
+#[test]
+fn continuous_boundaries_and_last_global_miner() {
+    use uore::continuous::admission;
+    let (m, t) = position(110, 0, 110);
+    let start = admission(1, 0, &m, &t, 0).unwrap();
+    assert_eq!(start.issued, 110); // No global unrefined left after a full claim.
+    let last = admission(2, 100, &m, &t, 100).unwrap();
+    assert_eq!((last.old_backing, last.issued), (100, 10));
+    assert_eq!(admission(3, 100, &m, &t, 0), Err(Error::Unavailable.into()));
+    assert_eq!(
+        admission(4, 111, &m, &t, 100),
+        Err(Error::InconsistentOre.into())
+    );
+    assert!(admission(5, 100, &m, &t, u64::MAX).is_err());
+    let (m, t) = position(20, 0, 500);
+    // The new unit exactly offsets the increment in the full-exit fee.
+    let dust = admission(6, 19, &m, &t, 18).unwrap();
+    assert_eq!((dust.won, dust.issued, dust.after.supply), (1, 0, 18));
+    assert_eq!(admission(7, 1, &m, &t, 1), Err(Error::Unavailable.into()));
+}
+
+#[test]
+fn continuous_issuance_conserves_incumbent_net_value() {
+    use uore::continuous::admission;
+    let mut next = samples(2153);
+    for _ in 0..10_000 {
+        let old = 2 + next() % 1_000_000_000_000;
+        let win = next() % 1_000_000_000;
+        let settled = next() % 1_000_000_000_000;
+        let outside = if next().is_multiple_of(5) {
+            0
+        } else {
+            next() % 1_000_000_000
+        };
+        let supply = 1 + next() % 1_000_000_000_000;
+        let (mut m, mut t) = position(old, settled, old + outside);
+        t.total_refined = 5_000_000_000_000;
+        t.rewards_factor = Numeric::from_fraction(next() % 1000, 1000);
+        m.update_rewards(&t);
+        t.rewards_factor += Numeric::from_fraction(next() % 1000, 1000);
+        let mut reference = m;
+        reference.update_rewards(&t);
+        let (old_net, _) = reference.claim_ore(&Clock::default(), &mut t.clone(), 10_000);
+        m.ore_unrefined += win;
+        m.lifetime_rewards_ore += win;
+        t.total_unrefined += win;
+        let q = admission(4, old, &m, &t, supply).unwrap();
+        let (combined, _) = m.claim_ore(&Clock::default(), &mut t, 10_000);
+        assert_eq!((q.old_backing, q.after.backing), (old_net, combined));
+        let lhs = u128::from(combined) * u128::from(supply);
+        let rhs = u128::from(old_net) * u128::from(q.after.supply);
+        assert!(lhs >= rhs && lhs - rhs < u128::from(old_net));
+        assert_eq!(q.after.supply, supply + q.issued);
+        assert_eq!(q.won, win);
+    }
+}
