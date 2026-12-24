@@ -214,6 +214,59 @@ fn successive_issuance_and_live_exits() {
     run(&mut expired, &crank, ix(FinalizeRound { round: two }));
     assert_eq!(mint_supply(&expired, &k), remaining.supply);
     assert_eq!(batch(&expired, &k, two).issued, 0);
+    // Bob pairs shares with part of his actual redemption proceeds. Keep
+    // the LP open through a checkpoint, fee distributions and issuance.
+    let cpmm = raydium::Pool::new(k.mint);
+    let owner = bob.pubkey();
+    let each = token(&vm, k.ore(owner)).amount.min(shares(&vm, &k, owner)) / 2;
+    run(&mut vm, &bob, cpmm.initialize(owner, each));
+    let units = token(&vm, cpmm.lp_account(owner)).amount;
+    assert_eq!(units, each - 100);
+    assert_eq!(cpmm.reserves(&vm), [each; 2]);
+    let mut time = vm.get_sysvar::<Clock>();
+    time.unix_timestamp += 10;
+    vm.set_sysvar(&time);
+    // If the LP pulls out and everyone else redeems, can the next award
+    // still be admitted against only minimum locked liquidity?
+    let mut dust = vm.clone();
+    run(&mut dust, &bob, cpmm.liquidity(owner, units, 1, true));
+    let locked_shares = cpmm.reserves(&dust)[0];
+    assert_eq!(locked_shares, 100);
+    let transfer = spl_token::instruction::transfer_checked(
+        &spl_token::ID,
+        &k.shares(owner),
+        &k.mint,
+        &k.shares(alice.pubkey()),
+        &owner,
+        &[],
+        shares(&dust, &k, owner),
+        TOKEN_DECIMALS,
+    )
+    .unwrap();
+    run(&mut dust, &bob, transfer);
+    for _ in 0..5 {
+        let balance = shares(&dust, &k, alice.pubkey());
+        if balance == 0 {
+            break;
+        }
+        let supply = mint_supply(&dust, &k);
+        assert_eq!(supply, balance + locked_shares);
+        let bps = u128::from(balance) * 10_000 / u128::from(supply);
+        run(&mut dust, &alice, signed(request(bps as u16), &alice));
+    }
+    assert_eq!(mint_supply(&dust, &k), locked_shares);
+    assert_eq!(shares(&dust, &k, alice.pubkey()), 0);
+    let dust_backing = pool(&dust, &k).last.backing;
+    assert!(dust_backing > 0);
+    next_round(&mut dust, &k, &crank, second, seed2);
+    run(&mut dust, &crank, checkpoint(two));
+    run(&mut dust, &crank, ix(FinalizeRound { round: two }));
+    let added = batch(&dust, &k, two).issued;
+    assert!(added > 0);
+    assert_eq!(mint_supply(&dust, &k), added + locked_shares);
+    assert_eq!(cpmm.reserves(&dust), [100; 2]);
+    assert_eq!(pool(&dust, &k).status, Status::Active);
+    println!("LP-only backing={dust_backing} shares={locked_shares} next issuance={added}");
     // Allocate a fraction of the captured external unrefined balance to a
     // disposable miner. ORE computes the two real fee distributions.
     let outside = Keypair::new();
@@ -266,6 +319,13 @@ fn successive_issuance_and_live_exits() {
     run(&mut vm, &bob, signed(ClaimRoundSol { round: two }, &bob));
     assert_eq!(mint_supply(&vm, &k), remaining.supply);
     run(&mut vm, &outside, sdk::claim_ore(outside.pubkey(), 10_000));
+    // An external swap is possible while direct vault exits are gated.
+    // Replay the same trade after finalization and compare exact outputs.
+    let buy = cpmm.swap(owner, MINT_ADDRESS, each / 10, 1);
+    let mut before_issue = vm.clone();
+    run(&mut before_issue, &bob, buy.clone());
+    let bought = shares(&before_issue, &k, owner) - shares(&vm, &k, owner);
+    assert!(bought > 0);
     // Compute incumbent value with the upstream claim code, independently
     // of the wrapper quote and snapshot, at the actual admission factor.
     let mut old = read::<Miner>(&vm, miner_pda(k.signer).0);
@@ -287,6 +347,21 @@ fn successive_issuance_and_live_exits() {
     run(&mut vm, &crank, ix(Sync));
     run(&mut vm, &crank, ix(Sync));
     assert_eq!(mint_supply(&vm, &k), last.supply);
+    assert_eq!(cpmm.reserves(&vm), [each; 2]);
+    assert_eq!(token(&vm, cpmm.lp_account(owner)).amount, units);
+    let mut after_issue = vm.clone();
+    run(&mut after_issue, &bob, buy);
+    assert_eq!(cpmm.reserves(&after_issue), cpmm.reserves(&before_issue));
+    assert_eq!(
+        shares(&after_issue, &k, owner) - shares(&vm, &k, owner),
+        bought
+    );
+    // Unwind the branch without trades to isolate Raydium's minimum lock.
+    run(&mut vm, &bob, cpmm.liquidity(owner, units, 1, true));
+    assert_eq!(token(&vm, cpmm.lp_account(owner)).amount, 0);
+    let locked = cpmm.reserves(&vm);
+    assert_eq!(locked, [100; 2]);
+    println!("LP each={each} units={units} bought={bought} locked={locked:?}");
     let old_bob = shares(&vm, &k, bob.pubkey());
     for u in [&alice, &bob] {
         run(&mut vm, u, signed(CollectRound { round: two }, u));
@@ -300,11 +375,12 @@ fn successive_issuance_and_live_exits() {
     assert_eq!(final_batch.distributed, b2.issued);
     assert_eq!(shares(&vm, &k, k.signer), 0);
     assert_eq!(
-        shares(&vm, &k, alice.pubkey()) + shares(&vm, &k, bob.pubkey()),
+        shares(&vm, &k, alice.pubkey()) + shares(&vm, &k, bob.pubkey()) + locked[0],
         last.supply
     );
     run(&mut vm, &bob, signed(CloseRound { round: two }, &bob));
     run(&mut vm, &alice, signed(request(1_000), &alice));
+    assert_eq!(cpmm.reserves(&vm), locked);
     println!(
         "first issued={issued} remaining={} won={} new shares={} total={} backing={}",
         remaining.supply, b2.won, b2.issued, last.supply, last.backing

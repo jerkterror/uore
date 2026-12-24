@@ -18,6 +18,8 @@ FORK_JSON=target/fork/mainnet.json scripts/test-continuous.sh
 
 The [fork test](tests/fork/continuous.rs) builds with `--features continuous` into `target/continuous`. It reads finalized public accounts once and runs transactions locally in LiteSVM. The starting round, users, competition, entropy inputs and an external miner's allocation are fixtures. The captured Entropy, ORE Mint and ORE programs execute the resets, checkpoints, fee distributions and claims.
 
+One participant pairs some of their redemption proceeds with uORE in a local Raydium CPMM pool. The test checks reserves, LP balances and identical swap output across the second issuance and sync. In a separate run it withdraws all available liquidity, consolidates and redeems all wallet shares, then issues again with only Raydium's 100 raw uORE units outstanding. At that scale a few base units of rounding can visibly change the rate used for the next issuance.
+
 This build requires a new program ID and initializes only before slot 100. The vault PDA signer retains mint authority for subsequent rounds. There is no freeze authority or instruction to mint an arbitrary amount. The existing pilot, vault accounts and fixed-supply mint cannot be reused.
 
 ### One miner, one mint, separate SOL per round
