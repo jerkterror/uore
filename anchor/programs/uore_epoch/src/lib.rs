@@ -16,6 +16,8 @@ use ore_api::{
 use solana_program::program::{invoke, invoke_signed};
 use solana_system_interface::instruction as system;
 use uore::accounting::{Redemption, Snapshot};
+mod compat;
+pub use compat::*;
 mod math;
 pub use math::*;
 mod native;
@@ -43,6 +45,12 @@ pub enum Fault {
     Pending,
     #[msg("Insufficient output or unsupported price")]
     Price,
+    #[msg("Unreviewed native version or configuration")]
+    Version,
+    #[msg("Bootstrap reserve is not funded")]
+    Bootstrap,
+    #[msg("Emergency recovery is unavailable or already active")]
+    Recovery,
 }
 
 #[program]
@@ -53,8 +61,7 @@ pub mod uore_epoch {
         require!(c.slot < 100, Fault::Phase);
         let p = &mut ctx.accounts.protocol;
         p.genesis = read::<Board>(&ctx.accounts.board)?.round_id;
-        p.observed_round = p.genesis;
-        p.observed_at = c.unix_timestamp;
+        p.bootstrap = ctx.accounts.payer.key();
         ctx.accounts.create_tokens()
     }
     pub fn initialize_epoch(ctx: Context<CreateEpoch>, id: u64) -> Result<()> {
@@ -87,14 +94,24 @@ pub mod uore_epoch {
     pub fn sync_rewards(ctx: Context<Vault>) -> Result<()> {
         ctx.accounts.sync(false)
     }
-    pub fn observe_board(ctx: Context<Observe>) -> Result<()> {
-        let p = &mut ctx.accounts.protocol;
-        let id = read::<Board>(&ctx.accounts.board)?.round_id;
-        if id > p.observed_round {
-            p.observed_round = id;
-            p.observed_at = Clock::get()?.unix_timestamp;
-        }
+    pub fn mark_epoch_due(ctx: Context<MarkDue>) -> Result<()> {
+        let a = ctx.accounts;
+        checked_version(&a.ore_data, ore_api::ID, ORE_SLOT)?;
+        let e = &mut a.epoch;
+        require!(
+            e.committed > 0
+                && e.deployed == 0
+                && !e.complete
+                && a.protocol.number(read::<Board>(&a.board)?.round_id)? >= e.id,
+            Fault::Phase
+        );
+        e.due_at = e.due_at.min(Clock::get()?.unix_timestamp);
         Ok(())
+    }
+    pub fn recover_unspent_capital(ctx: Context<Recover>) -> Result<()> {
+        ctx.accounts
+            .protocol
+            .recover(&mut ctx.accounts.epoch, Clock::get()?.unix_timestamp)
     }
     pub fn finalize_epoch(ctx: Context<Finalize>) -> Result<()> {
         ctx.accounts.finalize()

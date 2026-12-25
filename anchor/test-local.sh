@@ -14,4 +14,5 @@ if [[ ! -f "$FORK_JSON" ]]; then
     echo "Missing local account capture at $FORK_JSON. See anchor/README.md." >&2
     exit 1
 fi
+./check-native.sh
 cargo test --locked --test fork -- --ignored --nocapture

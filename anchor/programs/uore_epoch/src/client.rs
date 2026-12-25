@@ -114,10 +114,7 @@ pub fn commit_batches(
     per_epoch: u64,
 ) -> Result<Vec<Vec<Instruction>>> {
     require!((1..=30).contains(&count), Fault::Phase);
-    require!(
-        plan(per_epoch, LENGTH)? / 25 >= MIN_DEPLOY_LAMPORTS,
-        Fault::Budget
-    );
+    require!(per_epoch >= MIN_COMMITMENT, Fault::Budget);
     per_epoch
         .checked_mul(count as u64)
         .ok_or(error!(Fault::Math))?;
@@ -127,6 +124,9 @@ pub fn commit_batches(
     let mut instructions = Vec::with_capacity(count as usize);
     for id in first..=last {
         let keys = accounts::Commit {
+            ore_data: program_data(ore_api::ID),
+            entropy_data: program_data(ENTROPY),
+            config: CONFIG_ADDRESS,
             authority,
             protocol: pda(&[b"protocol"]),
             board: BOARD_ADDRESS,
@@ -145,4 +145,69 @@ pub fn commit_batches(
         .chunks(3)
         .map(<[Instruction]>::to_vec)
         .collect())
+}
+
+/// A keeper rereads a consistent snapshot after each step. Missing RPC data
+/// must be retried. Only a confirmed closed native round is represented by None.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Maintenance {
+    Checkpoint {
+        round: u64,
+        deadline: u64,
+        forfeited: bool,
+    },
+    Settle(u64),
+    Expire(u64),
+    Sync,
+}
+pub fn maintenance(
+    p: &Protocol,
+    clock: &Clock,
+    board: u64,
+    checkpoint: u64,
+    native: Option<&ore_api::state::Round>,
+) -> Result<Maintenance> {
+    let id = p.deployed_round;
+    if id != 0 && checkpoint != id && board > id {
+        let (deadline, forfeited) = if let Some(r) = native {
+            require!(r.id == id, Fault::Native);
+            // Reset can extend the provisional deployment deadline.
+            (r.closes_at, clock.slot >= r.closes_at)
+        } else {
+            (p.checkpoint_deadline, true)
+        };
+        return Ok(Maintenance::Checkpoint {
+            round: id,
+            deadline,
+            forfeited,
+        });
+    }
+    if p.head != 0 && clock.unix_timestamp >= p.head_expiry {
+        return Ok(Maintenance::Expire(p.head));
+    }
+    if id != 0 && checkpoint == id {
+        return Ok(Maintenance::Settle(id));
+    }
+    Ok(Maintenance::Sync)
+}
+
+/// Can be submitted by any fee payer, including when there are no mining epochs.
+pub fn sync_instruction() -> Instruction {
+    let authority = pda(&[b"miner_authority"]);
+    let keys = accounts::Vault {
+        ore_data: program_data(ore_api::ID),
+        protocol: pda(&[b"protocol"]),
+        authority,
+        miner: miner_pda(authority).0,
+        treasury: TREASURY_ADDRESS,
+        issuer: pda(&[b"mint_authority"]),
+        mint: pda(&[b"mint"]),
+        rebates: pda(&[b"rebates"]),
+        token_program: token::ID,
+    };
+    Instruction {
+        program_id: ID,
+        accounts: keys.to_account_metas(None),
+        data: instruction::SyncRewards {}.data(),
+    }
 }

@@ -27,6 +27,12 @@ pub struct Initialize<'info> {
     /// CHECK: created under the original SPL program and initialized atomically below.
     #[account(init,payer=payer,seeds=[b"rebates"],bump,owner=token_program.key(),space=TokenAccount::LEN)]
     pub rebates: UncheckedAccount<'info>,
+    /// CHECK: no instruction derives signer seeds for this PDA.
+    #[account(seeds=[b"permanent_authority"],bump)]
+    pub permanent_authority: UncheckedAccount<'info>,
+    /// CHECK: initialized exactly once as a classic SPL account.
+    #[account(init,payer=payer,seeds=[b"permanent"],bump,owner=token_program.key(),space=TokenAccount::LEN)]
+    pub permanent: UncheckedAccount<'info>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
 }
@@ -47,6 +53,7 @@ impl Initialize<'_> {
         for (vault, signer) in [
             (&self.principal, &self.principal_authority),
             (&self.rebates, &self.rebate_authority),
+            (&self.permanent, &self.permanent_authority),
         ] {
             token::initialize_account3(CpiContext::new(
                 program.clone(),
@@ -82,8 +89,14 @@ pub struct CreateEpoch<'info> {
 pub struct Commit<'info> {
     #[account(mut)]
     pub authority: Signer<'info>,
-    #[account(seeds=[b"protocol"],bump)]
+    #[account(mut,seeds=[b"protocol"],bump)]
     pub protocol: Account<'info, Protocol>,
+    /// CHECK: checked against canonical upgradeable loader account before funding.
+    pub ore_data: UncheckedAccount<'info>,
+    /// CHECK: version and owner checked before funding.
+    pub entropy_data: UncheckedAccount<'info>,
+    /// CHECK: exact canonical configuration checked before funding.
+    pub config: UncheckedAccount<'info>,
     /// CHECK: board ID determines enrollment.
     #[account(address=BOARD_ADDRESS)]
     pub board: UncheckedAccount<'info>,
@@ -97,13 +110,16 @@ pub struct Commit<'info> {
 }
 impl Commit<'_> {
     pub fn commit(&mut self, amount: u64) -> Result<()> {
+        require!(amount >= MIN_COMMITMENT, Fault::Budget);
         let e = &mut self.epoch;
-        self.protocol
-            .future(read::<Board>(&self.board)?.round_id, e.id)?;
-        require!(
-            !e.complete && plan(amount, LENGTH)? / 25 >= MIN_DEPLOY_LAMPORTS,
-            Fault::Budget
-        );
+        checked_version(&self.ore_data, ore_api::ID, ORE_SLOT)?;
+        check_mining(&self.entropy_data, &self.config)?;
+        self.protocol.record_commitment(
+            e,
+            read::<Board>(&self.board)?.round_id,
+            Clock::get()?.unix_timestamp,
+            self.authority.key(),
+        )?;
         invoke(
             &system::transfer(
                 self.authority.key,
@@ -232,8 +248,9 @@ pub fn send<'a>(
 }
 #[derive(Accounts)]
 pub struct Refund<'info> {
+    /// CHECK: the canonical receipt fixes this destination. Any payer can deliver SOL.
     #[account(mut)]
-    pub authority: Signer<'info>,
+    pub authority: UncheckedAccount<'info>,
     #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
     pub epoch: Account<'info, MiningEpoch>,
     #[account(mut,seeds=[b"epoch_sol",epoch.id.to_le_bytes().as_ref()],bump)]
@@ -246,8 +263,9 @@ impl Refund<'_> {
     pub fn refund(&mut self) -> Result<()> {
         let e = &mut self.epoch;
         let r = &mut self.receipt;
-        require!(e.complete && !r.sol_refunded, Fault::Phase);
-        let due = e.due(r, e.remaining, 0)?;
+        require!(e.complete || e.recovering, Fault::Phase);
+        let due = e.due(r, e.remaining, r.refunded_sol)?;
+        require!(due > 0, Fault::Outstanding);
         e.refunded = add(e.refunded, due)?;
         require!(e.refunded <= e.remaining, Fault::Math);
         pay_budget(
@@ -257,7 +275,7 @@ impl Refund<'_> {
             e.id,
             due,
         )?;
-        r.sol_refunded = true;
+        r.refunded_sol = add(r.refunded_sol, due)?;
         Ok(())
     }
 }
@@ -277,7 +295,7 @@ impl CloseReceipt<'_> {
         require!(
             e.complete
                 && e.rebate_finalized
-                && r.sol_refunded
+                && e.due(r, e.remaining, r.refunded_sol)? == 0
                 && e.due(r, e.principal, r.collected_principal_shares)? == 0
                 && e.due(
                     r,
@@ -319,4 +337,12 @@ pub fn pay_budget<'a>(
         &[&[b"epoch_sol", &bytes, &[bump]]],
     )?;
     Ok(())
+}
+
+#[derive(Accounts)]
+pub struct Recover<'info> {
+    #[account(mut,seeds=[b"protocol"],bump)]
+    pub protocol: Account<'info, Protocol>,
+    #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub epoch: Account<'info, MiningEpoch>,
 }

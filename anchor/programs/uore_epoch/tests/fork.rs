@@ -19,7 +19,8 @@ use spl_associated_token_account_client::{
 };
 use steel::{Discriminator, Numeric};
 use uore_epoch::{
-    accounts as a, client::*, instruction as ix, MiningEpoch, MiningReceipt, Protocol, ID, TERM,
+    accounts as a, client::*, instruction as ix, program_data, MiningEpoch, MiningReceipt,
+    Protocol, ID, MIN_COMMITMENT, TERM,
 };
 fn instruction(keys: impl ToAccountMetas, args: impl InstructionData) -> Instruction {
     Instruction {
@@ -142,6 +143,10 @@ fn fork() -> LiteSVM {
             .0
             .as_ref()
     );
+    vm.set_account(program_data(ore_api::ID), account(5))
+        .unwrap();
+    vm.set_account(program_data(uore_epoch::ENTROPY), account(12))
+        .unwrap();
     vm.add_program(ore_api::ID, &account(5).data[45..]).unwrap();
     vm.add_program_from_file(ID, "../../target/deploy/uore_epoch.so")
         .unwrap();
@@ -160,6 +165,7 @@ fn fork() -> LiteSVM {
 fn vault() -> a::Vault {
     let authority = pda(&[b"miner_authority"]);
     a::Vault {
+        ore_data: program_data(ore_api::ID),
         protocol: pda(&[b"protocol"]),
         authority,
         miner: miner_pda(authority).0,
@@ -184,6 +190,10 @@ fn lifecycle() {
     let v = vault();
     let auth = v.authority;
     let principal = pda(&[b"principal"]);
+    let permanent = pda(&[b"permanent"]);
+    let permanent_authority = pda(&[b"permanent_authority"]);
+    let ore_data = program_data(ore_api::ID);
+    let entropy_data = program_data(uore_epoch::ENTROPY);
     let automation = automation_pda(auth).0;
     let genesis = get::<Board>(&vm, BOARD_ADDRESS).round_id;
     let shares = ata(&user, &v.mint);
@@ -194,6 +204,8 @@ fn lifecycle() {
     }
     let initialize = instruction(
         a::Initialize {
+            permanent,
+            permanent_authority,
             payer: user,
             protocol: v.protocol,
             board: BOARD_ADDRESS,
@@ -233,6 +245,9 @@ fn lifecycle() {
     let commit = |id, authority, amount| {
         instruction(
             a::Commit {
+                ore_data,
+                entropy_data,
+                config: CONFIG_ADDRESS,
                 authority,
                 protocol: v.protocol,
                 board: BOARD_ADDRESS,
@@ -247,6 +262,7 @@ fn lifecycle() {
     let deploy = |id, round| {
         instruction(
             a::Deploy {
+                entropy_data,
                 vault: vault(),
                 epoch: epoch(id),
                 budget: budget(id),
@@ -263,6 +279,7 @@ fn lifecycle() {
     let checkpoint = |round| {
         instruction(
             a::Checkpoint {
+                ore_data,
                 caller: user,
                 protocol: v.protocol,
                 authority: auth,
@@ -280,6 +297,7 @@ fn lifecycle() {
     let settle = |id| {
         instruction(
             a::Settle {
+                permanent,
                 vault: vault(),
                 epoch: epoch(id),
                 budget: budget(id),
@@ -289,7 +307,7 @@ fn lifecycle() {
             ix::SettleRound {},
         )
     };
-    let sync = || instruction(vault(), ix::SyncRewards {});
+    let sync = sync_instruction;
     let finalize = |id, prior| {
         instruction(
             a::Finalize {
@@ -367,33 +385,53 @@ fn lifecycle() {
         );
         run(&mut vm, &alice, commit(id, user, 1_000_000_000), false);
     }
-    run(&mut vm, &bob, commit(1, bob.pubkey(), 1_000_000_000), true);
+    run(&mut vm, &bob, commit(1, bob.pubkey(), 1_000_000_000), false);
     let mut halted = vm.clone();
-    let id = genesis + 1;
-    board(&mut halted, id);
-    time(&mut halted, 15_000);
-    let observe = || {
+    let recover = |id| {
         instruction(
-            a::Observe {
+            a::Recover {
                 protocol: v.protocol,
-                board: BOARD_ADDRESS,
+                epoch: epoch(id),
             },
-            ix::ObserveBoard {},
+            ix::RecoverUnspentCapital {},
         )
     };
-    run(&mut halted, &bob, observe(), true);
-    time(&mut halted, 15_000 + uore_epoch::HALT - 1);
-    run(&mut halted, &bob, observe(), true);
-    run(&mut halted, &bob, finalize(3, None), false);
-    time(&mut halted, 15_000 + uore_epoch::HALT);
-    run(&mut halted, &bob, finalize(3, None), true);
+    // Native board movement and empty syncs are not mining progress.
+    let mark = || {
+        instruction(
+            a::MarkDue {
+                protocol: v.protocol,
+                epoch: epoch(1),
+                board: BOARD_ADDRESS,
+                ore_data,
+            },
+            ix::MarkEpochDue {},
+        )
+    };
+    run(&mut halted, &bob, mark(), false);
+    let due = 10000 + uore_epoch::HALT;
+    board(&mut halted, genesis + 1200);
+    time(&mut halted, 10_000);
+    run(&mut halted, &bob, mark(), true);
+    time(&mut halted, due - 1);
+    run(&mut halted, &alice, mark(), true);
+    run(&mut halted, &bob, sync(), true);
+    run(&mut halted, &bob, recover(1), false);
+    time(&mut halted, due);
+    run(&mut halted, &bob, recover(1), true);
+    run(&mut halted, &bob, recover(3), true);
     run(&mut halted, &alice, refund(3), true);
     assert_eq!(
         decoded::<MiningEpoch>(&halted, epoch(3)).refunded,
         1_000_000_000
     );
-    board(&mut halted, id + 1);
-    run(&mut halted, &bob, finalize(2, None), false);
+    run(
+        &mut halted,
+        &bob,
+        commit(2, bob.pubkey(), MIN_COMMITMENT),
+        false,
+    );
+    run(&mut halted, &alice, deploy(1, genesis + 1200), false);
     let first = genesis + 1000;
     board(&mut vm, first);
     time(&mut vm, 10_000);
@@ -401,11 +439,52 @@ fn lifecycle() {
     let deployed = get::<Miner>(&vm, v.miner);
     assert_eq!(
         deployed.sol,
-        [uore_epoch::plan(2_000_000_000, 1000).unwrap() / 25; 25]
+        [uore_epoch::plan(1_000_000_000, 1000).unwrap() / 25; 25]
     );
     run(&mut vm, &alice, deploy(1, first), false);
     run(&mut vm, &alice, checkpoint(first), false);
     run(&mut vm, &alice, settle(1), false);
+    let mut atom = vm.clone();
+    reset(&mut atom, first, 1);
+    run(&mut atom, &alice, checkpoint(first), true);
+    run(&mut atom, &bob, settle(1), true);
+    assert_eq!(supply(&atom), 0);
+    run(&mut atom, &bob, deploy(1, first + 1), true);
+    reset(&mut atom, first + 1, 2 * ONE_ORE);
+    run(&mut atom, &alice, checkpoint(first + 1), true);
+    run(&mut atom, &bob, settle(1), true);
+    assert_eq!(balance(&atom, permanent), ONE_ORE);
+    // Multiple small bootstrap awards. No free token is created to fill the reserve.
+    let mut small = vm.clone();
+    reset(&mut small, first, ONE_ORE);
+    run(&mut small, &alice, checkpoint(first), true);
+    run(&mut small, &bob, settle(1), true);
+    assert_eq!(balance(&small, permanent), 9 * ONE_ORE / 10);
+    assert_eq!(balance(&small, principal), 0);
+    run(
+        &mut small,
+        &bob,
+        commit(2, bob.pubkey(), 1_000_000_000),
+        false,
+    );
+    run(&mut small, &alice, deploy(1, first + 1), true);
+    reset(&mut small, first + 1, ONE_ORE);
+    run(&mut small, &alice, checkpoint(first + 1), true);
+    run(&mut small, &bob, settle(1), true);
+    assert_eq!(balance(&small, permanent), ONE_ORE);
+    assert_eq!(balance(&small, principal), 8 * ONE_ORE / 10);
+    run(
+        &mut small,
+        &bob,
+        commit(2, bob.pubkey(), MIN_COMMITMENT - 1),
+        false,
+    );
+    run(
+        &mut small,
+        &bob,
+        commit(2, bob.pubkey(), MIN_COMMITMENT),
+        true,
+    );
     reset(&mut vm, first, 10 * ONE_ORE);
     run(&mut vm, &alice, checkpoint(first), true);
     run(&mut vm, &alice, checkpoint(first), true);
@@ -414,6 +493,42 @@ fn lifecycle() {
     run(&mut vm, &alice, settle(1), false);
     assert_eq!(supply(&vm), 9 * ONE_ORE);
     assert_eq!(decoded::<MiningEpoch>(&vm, epoch(1)).weight, 0);
+    let locked =
+        spl_token::state::Account::unpack(&vm.get_account(&permanent).unwrap().data).unwrap();
+    assert_eq!(
+        (locked.owner, locked.amount),
+        (permanent_authority, ONE_ORE)
+    );
+    assert!(locked.delegate.is_none() && locked.close_authority.is_none());
+    let mut changed = vm.clone();
+    let mut config = changed.get_account(&CONFIG_ADDRESS).unwrap();
+    config.data[160] ^= 1;
+    changed.set_account(CONFIG_ADDRESS, config).unwrap();
+    run(
+        &mut changed,
+        &bob,
+        commit(2, bob.pubkey(), 1_000_000_000),
+        false,
+    );
+    run(&mut changed, &bob, deploy(1, first + 1), false);
+    let mut upgraded = vm.clone();
+    let mut code = upgraded.get_account(&ore_data).unwrap();
+    code.data[4] ^= 1;
+    upgraded.set_account(ore_data, code).unwrap();
+    run(
+        &mut upgraded,
+        &bob,
+        commit(2, bob.pubkey(), 1_000_000_000),
+        false,
+    );
+    run(&mut upgraded, &bob, deploy(1, first + 1), false);
+    run(
+        &mut upgraded,
+        &alice,
+        collect(1, Action::CollectPrincipal),
+        true,
+    );
+    assert_eq!(balance(&upgraded, shares), 8 * ONE_ORE);
     // Reject a redirected collection, including a valid SPL account of a different wallet.
     let mut redirect = collect(1, Action::CollectAll);
     redirect
@@ -441,20 +556,52 @@ fn lifecycle() {
     );
     let meta = combined.send_transaction(tx).unwrap();
     println!("three receipts {} CU", meta.compute_units_consumed);
-    assert_eq!(balance(&combined, shares), 9 * ONE_ORE / 2);
+    assert_eq!(balance(&combined, shares), 8 * ONE_ORE);
     run(&mut vm, &alice, collect(1, Action::CollectAll), true);
-    assert_eq!(balance(&vm, shares), 9 * ONE_ORE / 2);
+    assert_eq!(balance(&vm, shares), 8 * ONE_ORE);
     run(&mut vm, &alice, refund(1), false);
     run(&mut vm, &alice, finalize(1, None), false);
     run(&mut vm, &alice, deploy(1, first + 1), true);
+    // Independent wallet burns between deployment and checkpoint must reprice
+    // only the incoming award. Even burning every liquid token leaves 1 uORE.
+    for bps in [9000, 9900, 9990, 10_000] {
+        let mut burned = vm.clone();
+        let amount = 8 * ONE_ORE * bps / 10_000;
+        let burn =
+            spl_token::instruction::burn(&TOKEN, &shares, &v.mint, &user, &[], amount).unwrap();
+        run(&mut burned, &alice, burn, true);
+        let remaining = 9 * ONE_ORE - amount;
+        assert_eq!(supply(&burned), remaining);
+        reset(&mut burned, first + 1, 10 * ONE_ORE);
+        run(&mut burned, &alice, checkpoint(first + 1), true);
+        run(&mut burned, &bob, settle(1), true);
+        assert_eq!(balance(&burned, principal), remaining);
+        assert_eq!(supply(&burned), 2 * remaining);
+        assert_eq!(balance(&burned, permanent), ONE_ORE);
+    }
+    let mut last = vm.clone();
+    let mut attempts = 0;
+    loop {
+        let bps = balance(&last, shares) * 10_000 / supply(&last);
+        if bps == 0 {
+            break;
+        }
+        run(&mut last, &alice, redeem(bps as u16, 1), true);
+        attempts += 1;
+        assert!(attempts < 10);
+    }
+    assert_eq!(balance(&last, permanent), ONE_ORE);
+    assert!(balance(&last, shares) * 10_000 < supply(&last));
+    println!("final wallet residual {} atoms", balance(&last, shares));
+    run(&mut last, &alice, redeem(1, 1), false);
     let mut tiny = vm.clone();
     gain(&mut tiny);
     reset(&mut tiny, first + 1, 1);
     run(&mut tiny, &alice, checkpoint(first + 1), true);
     run(&mut tiny, &alice, settle(1), true);
-    assert!(decoded::<Protocol>(&tiny, v.protocol).below_share_award);
+    assert_eq!(decoded::<MiningEpoch>(&tiny, epoch(1)).dust_awards, 1);
     assert_eq!(decoded::<MiningEpoch>(&tiny, epoch(1)).weight, 0);
-    run(&mut tiny, &alice, deploy(1, first + 2), false);
+    run(&mut tiny, &alice, deploy(1, first + 2), true);
     run(&mut tiny, &alice, redeem(500, 1), true);
     run(&mut vm, &alice, redeem(500, u64::MAX), false);
     assert_eq!(balance(&vm, destination), 0);
@@ -476,10 +623,23 @@ fn lifecycle() {
     assert_eq!(supply(&vm), supply(&immediate));
     let e = decoded::<MiningEpoch>(&vm, epoch(1));
     assert!(e.weight > 0 && e.returned > 0);
-    assert_eq!(e.remaining as u128 + e.deployed, 2_000_000_000 + e.returned);
+    assert_eq!(e.remaining as u128 + e.deployed, 1_000_000_000 + e.returned);
     assert_eq!(balance(&vm, v.rebates), 0);
+    // Keep a public two-receipt epoch for the emergency recovery test.
+    let mut emergency = vm.clone();
+    run(
+        &mut emergency,
+        &bob,
+        commit(2, bob.pubkey(), 1_000_000_000),
+        true,
+    );
     board(&mut vm, first + 1000);
-    run(&mut vm, &bob, commit(2, bob.pubkey(), 100_000), false);
+    run(
+        &mut vm,
+        &bob,
+        commit(2, bob.pubkey(), MIN_COMMITMENT),
+        false,
+    );
     run(&mut vm, &bob, finalize(1, None), true);
     run(&mut vm, &alice, refund(1), true);
     run(&mut vm, &alice, refund(1), false);
@@ -532,9 +692,7 @@ fn lifecycle() {
         let gain = live.refined - post.recognized_refined;
         run(&mut cycle, &alice, sync(), true);
         let minted = decoded::<Protocol>(&cycle, v.protocol).funded - post.funded;
-        assert!(
-            minted as u128 * live.backing as u128 <= supply(&cycle) as u128 * (gain / 5) as u128
-        );
+        assert!(minted * live.backing as u128 <= supply(&cycle) as u128 * (gain / 5) as u128);
         let s = supply(&cycle);
         run(
             &mut cycle,
@@ -548,6 +706,66 @@ fn lifecycle() {
     // Exercise FIFO links, an expired native round and a full refund.
     let mut next = vm.clone();
     let second = first + 1000;
+    board(&mut emergency, second);
+    run(&mut emergency, &bob, finalize(1, None), true);
+    time(&mut emergency, 20_000);
+    run(&mut emergency, &bob, deploy(2, second), true);
+    let open = decoded::<MiningEpoch>(&emergency, epoch(2));
+    let timeout = 20_000 + uore_epoch::HALT;
+    time(&mut emergency, timeout - 1);
+    run(&mut emergency, &bob, recover(2), false);
+    time(&mut emergency, timeout);
+    let mut offline = emergency.clone();
+    // Unrelated native data can be absent during the entire local refund.
+    for key in [ore_data, BOARD_ADDRESS, v.miner, TREASURY_ADDRESS] {
+        offline.set_account(key, Account::default()).unwrap();
+    }
+    run(&mut offline, &bob, recover(2), true);
+    run(&mut offline, &bob, refund(2), true);
+    run(&mut offline, &alice, refund(2), false);
+    run(&mut offline, &bob, recover(3), true);
+    run(&mut offline, &alice, refund(3), true);
+    let mut resumed = emergency.clone();
+    run(&mut resumed, &bob, recover(2), true);
+    run(&mut resumed, &alice, refund(2), true);
+    run(&mut resumed, &alice, close(2), false);
+    let before = decoded::<MiningReceipt>(&resumed, receipt(2, user)).refunded_sol;
+    assert_eq!(before, open.remaining / 2);
+    reset(&mut resumed, second, ONE_ORE);
+    run(&mut resumed, &alice, checkpoint(second), true);
+    for bank in [&mut resumed, &mut emergency] {
+        // Settlement may arrive before or after someone observes the timeout.
+        if decoded::<Protocol>(bank, v.protocol).deployed_round == second
+            && get::<Miner>(bank, v.miner).checkpoint_id != second
+        {
+            reset(bank, second, ONE_ORE);
+            run(
+                bank,
+                &bob,
+                sdk::checkpoint(bob.pubkey(), auth, second),
+                true,
+            );
+        }
+        run(bank, &bob, settle(2), true);
+        run(bank, &bob, settle(2), false);
+        run(bank, &bob, deploy(2, second + 1), false);
+        run(bank, &alice, refund(2), true);
+        run(bank, &alice, refund(2), false);
+        let end = decoded::<MiningEpoch>(bank, epoch(2));
+        assert!(end.recovering && end.remaining > open.remaining);
+        assert_eq!(
+            decoded::<MiningReceipt>(bank, receipt(2, user)).refunded_sol,
+            end.remaining / 2
+        );
+        run(bank, &alice, collect(2, Action::CollectPrincipal), true);
+        assert_eq!(
+            decoded::<MiningReceipt>(bank, receipt(2, user)).collected_principal_shares,
+            end.principal / 2
+        );
+        run(bank, &bob, finalize(2, Some(epoch(1))), true);
+        run(bank, &bob, recover(3), true);
+        run(bank, &alice, refund(3), true);
+    }
     time(&mut next, 20_000);
     run(&mut next, &bob, deploy(2, second), true);
     reset(&mut next, second, ONE_ORE);
@@ -614,6 +832,32 @@ fn lifecycle() {
     run(&mut vm, &alice, transfer, true);
     gain(&mut vm);
     run(&mut vm, &bob, sync(), true);
+    // A long native outage cannot block delivery of already minted SPL shares.
+    let mut isolated = vm.clone();
+    time(&mut isolated, 10_000 + TERM * 5);
+    for key in [ore_data, BOARD_ADDRESS, v.miner, TREASURY_ADDRESS] {
+        isolated.set_account(key, Account::default()).unwrap();
+    }
+    run(
+        &mut isolated,
+        &bob,
+        instruction(
+            a::Expire {
+                protocol: v.protocol,
+                epoch: epoch(1),
+            },
+            ix::FinalizeRebate {},
+        ),
+        true,
+    );
+    run(
+        &mut isolated,
+        &alice,
+        collect(1, Action::CollectMiningRewards),
+        true,
+    );
+    assert!(balance(&isolated, shares) > 0);
+    run(&mut isolated, &alice, close(1), true);
     let before_end = decoded::<Protocol>(&vm, v.protocol);
     time(&mut vm, 10_000 + TERM);
     run(&mut vm, &alice, collect(1, Action::CollectAll), false);

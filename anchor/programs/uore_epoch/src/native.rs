@@ -28,6 +28,9 @@ fn signer_bump() -> [u8; 1] {
 
 #[derive(Accounts)]
 pub struct Vault<'info> {
+    /// CHECK: pinned before reading native state or signing a CPI.
+    #[account(constraint=checked_version(&ore_data,ore_api::ID,ORE_SLOT).is_ok() @ Fault::Version)]
+    pub ore_data: UncheckedAccount<'info>,
     #[account(mut,seeds=[b"protocol"],bump)]
     pub protocol: Box<Account<'info, Protocol>>,
     #[account(mut,seeds=[b"miner_authority"],bump,constraint=authority.data_is_empty())]
@@ -71,6 +74,10 @@ impl<'info> Vault<'info> {
         Ok(())
     }
     fn fund(&mut self, t: &Treasury, s: Snapshot, mandatory: bool) -> Result<()> {
+        require!(
+            s.backing <= MAX_BACKING && s.supply >= self.protocol.locked,
+            Fault::Price
+        );
         let n = self.protocol.fund(
             Clock::get()?.unix_timestamp,
             factor(t)?,
@@ -101,23 +108,16 @@ impl<'info> Vault<'info> {
         let t = read::<Treasury>(&self.treasury)?;
         let s = Snapshot::read(Clock::get()?.slot, &m, &t, self.mint.supply)?;
         require!(
-            (s.supply > 0 && s.backing > 0)
-                || (s.supply == 0 && s.unrefined == 0 && s.refined == 0),
+            (s.supply > 0 && s.backing > 0) || (s.supply == 0 && s.backing == 0 && p.locked == 0),
             Fault::Price
         );
         self.fund(&t, s, mandatory)
     }
 }
 #[derive(Accounts)]
-pub struct Observe<'info> {
-    #[account(mut,seeds=[b"protocol"],bump)]
-    pub protocol: Account<'info, Protocol>,
-    /// CHECK: canonical native board.
-    #[account(address=BOARD_ADDRESS)]
-    pub board: UncheckedAccount<'info>,
-}
-#[derive(Accounts)]
 pub struct Deploy<'info> {
+    /// CHECK: pinned entropy deployment required for new exposure.
+    pub entropy_data: UncheckedAccount<'info>,
     pub vault: Vault<'info>,
     #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
     pub epoch: Account<'info, MiningEpoch>,
@@ -159,7 +159,13 @@ impl Deploy<'_> {
             Fault::Pending
         );
         require!(v.protocol.number(id)? == e.id && !e.complete, Fault::Phase);
-        require!(!v.protocol.below_share_award, Fault::Price);
+        check_mining(&self.entropy_data, &self.config)?;
+        require!(
+            e.id > v.protocol.recovery_through
+                && !e.recovering
+                && !v.protocol.stalled(e, c.unix_timestamp)?,
+            Fault::Recovery
+        );
         v.sync(false)?;
         let p = &mut v.protocol;
         let n = LENGTH - sub(id, p.genesis)? % LENGTH;
@@ -226,10 +232,15 @@ impl Deploy<'_> {
             sub(reserve, v.authority.lamports())? <= extra,
             Fault::Budget
         );
+        let round = read::<ore_api::state::Round>(&self.round)?;
+        require!(round.id == id && round.closes_at > c.slot, Fault::Native);
+        p.checkpoint_deadline = round.closes_at;
+        p.progress_at = c.unix_timestamp;
         p.mining_epoch = e.id;
         p.deployed_round = id;
         p.gross = gross;
         p.returned_before = returned;
+        p.authority_after_deploy = v.authority.lamports();
         e.remaining = sub(e.remaining, gross)?;
         e.deployed = e
             .deployed
@@ -241,6 +252,8 @@ impl Deploy<'_> {
 }
 #[derive(Accounts)]
 pub struct Checkpoint<'info> {
+    /// CHECK: pinned native version.
+    pub ore_data: UncheckedAccount<'info>,
     #[account(mut)]
     pub caller: Signer<'info>,
     #[account(seeds=[b"protocol"],bump)]
@@ -269,6 +282,7 @@ pub struct Checkpoint<'info> {
 }
 impl Checkpoint<'_> {
     pub fn checkpoint(&self) -> Result<()> {
+        checked_version(&self.ore_data, ore_api::ID, ORE_SLOT)?;
         let id = self.protocol.deployed_round;
         let auth = self.authority.key();
         require!(
@@ -289,6 +303,11 @@ impl Checkpoint<'_> {
 
 #[derive(Accounts)]
 pub struct Settle<'info> {
+    #[account(mut,seeds=[b"permanent"],bump,token::mint=vault.mint,
+        constraint=permanent.amount>=vault.protocol.locked,
+        constraint=permanent.owner==Pubkey::find_program_address(&[b"permanent_authority"],&ID).0,
+        constraint=permanent.delegate.is_none() && permanent.close_authority.is_none())]
+    pub permanent: Account<'info, TokenAccount>,
     pub vault: Vault<'info>,
     #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
     pub epoch: Account<'info, MiningEpoch>,
@@ -303,7 +322,8 @@ impl Settle<'_> {
         let v = &mut self.vault;
         let p = &v.protocol;
         let e = &mut self.epoch;
-        let slot = Clock::get()?.slot;
+        let clock = Clock::get()?;
+        let slot = clock.slot;
         let id = p.deployed_round;
         require!(
             id != 0 && p.mining_epoch == e.id && !e.complete,
@@ -313,7 +333,11 @@ impl Settle<'_> {
         require!(m.round_id == id && m.checkpoint_id == id, Fault::Pending);
         let t = read::<Treasury>(&v.treasury)?;
         let returned = sub(m.lifetime_returned_sol, p.returned_before)?;
-        require!(returned <= p.gross, Fault::Native);
+        require!(
+            returned <= p.gross
+                && v.authority.lamports() >= add(p.authority_after_deploy, returned)?,
+            Fault::Native
+        );
         let old_u = p.unrefined;
         let won = sub(m.ore_unrefined, old_u)?;
         let mut issued = 0;
@@ -337,21 +361,33 @@ impl Settle<'_> {
             old.ore_unrefined = old_u;
             let snapshot = Snapshot::read(slot, &old, &before, v.mint.supply)?;
             v.fund(&before, snapshot, true)?;
-            let award = uore::continuous::admission(slot, old_u, &m, &boundary, v.mint.supply)?;
-            issued = award.issued;
-            if issued > 0 && v.mint.supply > 0 {
-                e.weight = add(
-                    e.weight,
-                    weight(won, snapshot.refined, award.after.backing)?,
-                )?;
+            // The first raw atom can be entirely consumed by the native
+            // minimum fee. Only the same exclusive bootstrap participant can
+            // continue from that recorded zero-net position.
+            if v.mint.supply == 0 {
+                require!(
+                    snapshot.backing == 0 && v.protocol.locked == 0,
+                    Fault::Price
+                );
+                issued = Snapshot::read(slot, &m, &boundary, 0)?.backing;
+            } else {
+                let award = uore::continuous::admission(slot, old_u, &m, &boundary, v.mint.supply)?;
+                issued = award.issued;
+                if issued > 0 {
+                    e.weight = add(
+                        e.weight,
+                        weight(won, snapshot.refined, award.after.backing)?,
+                    )?;
+                }
             }
-            v.issue(self.principal.to_account_info(), issued)?;
-            e.principal = add(e.principal, issued)?;
+            let locked = v.protocol.split_principal(e, issued)?;
+            v.issue(self.permanent.to_account_info(), locked)?;
+            v.issue(self.principal.to_account_info(), sub(issued, locked)?)?;
             if issued == 0 {
-                // A positive award can round to zero at an extreme NAV.
-                // Settle SOL and leave exits open, but stop risking new capital.
-                v.protocol.below_share_award = true;
-                msg!("award below one share {}", won);
+                // One rounding event loses less than B/S ORE atoms. A fully
+                // funded 1 uORE reserve bounds that below 0.00003 ORE.
+                e.dust_awards = add(e.dust_awards, won)?;
+                msg!("sub-share award {}", won);
             }
         }
         let live = Snapshot::read(slot, &m, &t, v.mint.supply)?;
@@ -373,6 +409,15 @@ impl Settle<'_> {
             .ok_or(error!(Fault::Math))?;
         e.remaining = add(e.remaining, returned)?;
         let p = &mut v.protocol;
+        if !e.recovering && (e.id <= p.recovery_through || p.stalled(e, clock.unix_timestamp)?) {
+            // A late native result cannot revive a timed-out mining commitment.
+            p.recover(e, clock.unix_timestamp)?;
+        }
+        if !e.recovering {
+            p.progress_at = clock.unix_timestamp;
+        }
+        p.checkpoint_deadline = 0;
+        p.authority_after_deploy = 0;
         p.unrefined = m.ore_unrefined;
         p.last_settled = id;
         p.deployed_round = 0;
@@ -399,10 +444,8 @@ impl Finalize<'_> {
         let id = read::<Board>(&self.board)?.round_id;
         let p = &self.vault.protocol;
         let e = &mut self.epoch;
-        let halted = id == p.observed_round
-            && now.checked_sub(p.observed_at).ok_or(error!(Fault::Math))? >= HALT;
         require!(
-            !e.complete && (p.number(id)? > e.id || halted),
+            !e.complete && (e.recovering || p.number(id)? > e.id),
             Fault::Phase
         );
         // An optional writable tail must never alias the epoch being finalized,
@@ -469,6 +512,10 @@ impl Redeem<'_> {
         let t = read::<Treasury>(&v.treasury)?;
         let s = Snapshot::read(Clock::get()?.slot, &m, &t, v.mint.supply)?;
         let q = s.check_burn(request, self.shares.amount)?;
+        require!(
+            sub(s.supply, q.shares_in)? >= v.protocol.locked,
+            Fault::Price
+        );
         let before = self.temporary.amount;
         invoke_signed(
             &sdk::claim_ore(v.authority.key(), request.bps as u64),
@@ -512,9 +559,21 @@ impl Redeem<'_> {
         let p = &mut self.vault.protocol;
         p.unrefined = post.ore_unrefined;
         p.recognized_refined = post.ore_refined;
-        if q.shares_in == s.supply && post.ore_unrefined == 0 && post.ore_refined == 0 {
-            p.below_share_award = false;
-        }
         Ok(())
     }
+}
+
+/// Optional evidence that a native epoch has arrived sooner than the local
+/// fallback clock. Can only move a deadline earlier and never counts as progress.
+#[derive(Accounts)]
+pub struct MarkDue<'info> {
+    #[account(seeds=[b"protocol"],bump)]
+    pub protocol: Account<'info, Protocol>,
+    #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub epoch: Account<'info, MiningEpoch>,
+    /// CHECK: canonical board checked by read.
+    #[account(address=BOARD_ADDRESS)]
+    pub board: UncheckedAccount<'info>,
+    /// CHECK: canonical ProgramData checked before interpreting a native ID.
+    pub ore_data: UncheckedAccount<'info>,
 }
