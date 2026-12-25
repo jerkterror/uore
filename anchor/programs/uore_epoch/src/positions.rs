@@ -1,0 +1,322 @@
+use super::*;
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    /// CHECK: canonical board, owner and layout checked in read.
+    #[account(address=BOARD_ADDRESS)]
+    pub board: UncheckedAccount<'info>,
+    #[account(init,payer=payer,seeds=[b"protocol"],bump,space=8+Protocol::INIT_SPACE)]
+    pub protocol: Box<Account<'info, Protocol>>,
+    /// CHECK: PDA signs only the two issuance paths.
+    #[account(seeds=[b"mint_authority"],bump)]
+    pub issuer: UncheckedAccount<'info>,
+    /// CHECK: created under the original SPL program and initialized atomically below.
+    #[account(init,payer=payer,seeds=[b"mint"],bump,owner=token_program.key(),space=Mint::LEN)]
+    pub mint: UncheckedAccount<'info>,
+    /// CHECK: deterministic SPL account authority.
+    #[account(seeds=[b"principal_authority"],bump)]
+    pub principal_authority: UncheckedAccount<'info>,
+    /// CHECK: deterministic SPL account authority.
+    #[account(seeds=[b"rebate_authority"],bump)]
+    pub rebate_authority: UncheckedAccount<'info>,
+    /// CHECK: created under the original SPL program and initialized atomically below.
+    #[account(init,payer=payer,seeds=[b"principal"],bump,owner=token_program.key(),space=TokenAccount::LEN)]
+    pub principal: UncheckedAccount<'info>,
+    /// CHECK: created under the original SPL program and initialized atomically below.
+    #[account(init,payer=payer,seeds=[b"rebates"],bump,owner=token_program.key(),space=TokenAccount::LEN)]
+    pub rebates: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+impl Initialize<'_> {
+    pub fn create_tokens(&self) -> Result<()> {
+        let mint = self.mint.to_account_info();
+        let program = self.token_program.to_account_info();
+        token::initialize_mint2(
+            CpiContext::new(
+                program.clone(),
+                token::InitializeMint2 { mint: mint.clone() },
+            ),
+            TOKEN_DECIMALS,
+            self.issuer.key,
+            None,
+        )?;
+        for (vault, signer) in [
+            (&self.principal, &self.principal_authority),
+            (&self.rebates, &self.rebate_authority),
+        ] {
+            token::initialize_account3(CpiContext::new(
+                program.clone(),
+                token::InitializeAccount3 {
+                    mint: mint.clone(),
+                    account: vault.to_account_info(),
+                    authority: signer.to_account_info(),
+                },
+            ))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+#[instruction(id:u64)]
+pub struct CreateEpoch<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(seeds=[b"protocol"],bump)]
+    pub protocol: Account<'info, Protocol>,
+    /// CHECK: canonical board, verified before enrollment.
+    #[account(address=BOARD_ADDRESS)]
+    pub board: UncheckedAccount<'info>,
+    #[account(init,payer=payer,seeds=[b"epoch",id.to_le_bytes().as_ref()],bump,space=8+MiningEpoch::INIT_SPACE)]
+    pub epoch: Account<'info, MiningEpoch>,
+    #[account(mut,seeds=[b"epoch_sol",id.to_le_bytes().as_ref()],bump)]
+    pub budget: SystemAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct Commit<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(seeds=[b"protocol"],bump)]
+    pub protocol: Account<'info, Protocol>,
+    /// CHECK: board ID determines enrollment.
+    #[account(address=BOARD_ADDRESS)]
+    pub board: UncheckedAccount<'info>,
+    #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub epoch: Account<'info, MiningEpoch>,
+    #[account(mut,seeds=[b"epoch_sol",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub budget: SystemAccount<'info>,
+    #[account(init,payer=authority,space=8+MiningReceipt::INIT_SPACE,seeds=[b"receipt",epoch.id.to_le_bytes().as_ref(),authority.key().as_ref()],bump)]
+    pub receipt: Account<'info, MiningReceipt>,
+    pub system_program: Program<'info, System>,
+}
+impl Commit<'_> {
+    pub fn commit(&mut self, amount: u64) -> Result<()> {
+        let e = &mut self.epoch;
+        self.protocol
+            .future(read::<Board>(&self.board)?.round_id, e.id)?;
+        require!(
+            !e.complete && plan(amount, LENGTH)? / 25 >= MIN_DEPLOY_LAMPORTS,
+            Fault::Budget
+        );
+        invoke(
+            &system::transfer(
+                self.authority.key,
+                self.budget.to_account_info().key,
+                amount,
+            ),
+            &[
+                self.authority.to_account_info(),
+                self.budget.to_account_info(),
+                self.system_program.to_account_info(),
+            ],
+        )?;
+        e.committed = add(e.committed, amount)?;
+        e.remaining = add(e.remaining, amount)?;
+        e.target = plan(e.committed, LENGTH)?;
+        e.outstanding = add(e.outstanding, 1)?;
+        self.receipt.authority = self.authority.key();
+        self.receipt.committed_sol = amount;
+        self.receipt.epoch_id = e.id;
+        Ok(())
+    }
+}
+#[derive(Accounts)]
+pub struct Collect<'info> {
+    pub authority: Signer<'info>,
+    #[account(seeds=[b"protocol"],bump)]
+    pub protocol: Account<'info, Protocol>,
+    #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub epoch: Account<'info, MiningEpoch>,
+    #[account(mut,has_one=authority,seeds=[b"receipt",epoch.id.to_le_bytes().as_ref(),authority.key().as_ref()],bump)]
+    pub receipt: Account<'info, MiningReceipt>,
+    #[account(seeds=[b"mint"],bump)]
+    pub mint: Account<'info, Mint>,
+    #[account(mut,token::authority=authority,token::mint=mint)]
+    pub destination: Account<'info, TokenAccount>,
+    /// CHECK: distinct PDA authority for each distribution account.
+    #[account(seeds=[b"principal_authority"],bump)]
+    pub principal_authority: UncheckedAccount<'info>,
+    /// CHECK: derived SPL authority.
+    #[account(seeds=[b"rebate_authority"],bump)]
+    pub rebate_authority: UncheckedAccount<'info>,
+    #[account(mut,seeds=[b"principal"],bump,token::mint=mint,token::authority=principal_authority)]
+    pub principal: Account<'info, TokenAccount>,
+    #[account(mut,seeds=[b"rebates"],bump,token::mint=mint,token::authority=rebate_authority)]
+    pub rebates: Account<'info, TokenAccount>,
+    pub token_program: Program<'info, Token>,
+}
+#[event]
+pub struct Collection {
+    pub authority: Pubkey,
+    pub epoch_id: u64,
+    pub principal: u64,
+    pub rewards: u64,
+}
+impl Collect<'_> {
+    pub fn collect(&mut self, principal: bool, rewards: bool) -> Result<()> {
+        require!(principal || rewards, Fault::Phase);
+        let e = &mut self.epoch;
+        let r = &mut self.receipt;
+        let before = (r.collected_principal_shares, r.collected_rebate_shares);
+        if principal {
+            let due = e.due(r, e.principal, r.collected_principal_shares)?;
+            send(
+                &self.principal,
+                &self.destination,
+                &self.principal_authority,
+                b"principal_authority",
+                &self.token_program,
+                due,
+            )?;
+            r.collected_principal_shares = add(r.collected_principal_shares, due)?;
+            e.collected_principal = add(e.collected_principal, due)?;
+            require!(e.collected_principal <= e.principal, Fault::Math);
+        }
+        if rewards {
+            let funded = e.rewards(&self.protocol, Clock::get()?.unix_timestamp)?;
+            let due = e.due(r, funded, r.collected_rebate_shares)?;
+            send(
+                &self.rebates,
+                &self.destination,
+                &self.rebate_authority,
+                b"rebate_authority",
+                &self.token_program,
+                due,
+            )?;
+            r.collected_rebate_shares = add(r.collected_rebate_shares, due)?;
+            e.collected_rebate_shares = add(e.collected_rebate_shares, due)?;
+            require!(e.collected_rebate_shares <= funded, Fault::Math);
+        }
+        if before != (r.collected_principal_shares, r.collected_rebate_shares) {
+            emit!(Collection {
+                authority: r.authority,
+                epoch_id: e.id,
+                principal: sub(r.collected_principal_shares, before.0)?,
+                rewards: sub(r.collected_rebate_shares, before.1)?
+            });
+        }
+        Ok(())
+    }
+}
+pub fn send<'a>(
+    from: &Account<'a, TokenAccount>,
+    to: &Account<'a, TokenAccount>,
+    authority: &AccountInfo<'a>,
+    seed: &[u8],
+    token_program: &Program<'a, Token>,
+    amount: u64,
+) -> Result<()> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let (key, bump) = Pubkey::find_program_address(&[seed], &ID);
+    require_keys_eq!(key, *authority.key);
+    token::transfer(
+        CpiContext::new_with_signer(
+            token_program.to_account_info(),
+            token::Transfer {
+                from: from.to_account_info(),
+                to: to.to_account_info(),
+                authority: authority.clone(),
+            },
+            &[&[seed, &[bump]]],
+        ),
+        amount,
+    )
+}
+#[derive(Accounts)]
+pub struct Refund<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub epoch: Account<'info, MiningEpoch>,
+    #[account(mut,seeds=[b"epoch_sol",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub budget: SystemAccount<'info>,
+    #[account(mut,has_one=authority,seeds=[b"receipt",epoch.id.to_le_bytes().as_ref(),authority.key().as_ref()],bump)]
+    pub receipt: Account<'info, MiningReceipt>,
+    pub system_program: Program<'info, System>,
+}
+impl Refund<'_> {
+    pub fn refund(&mut self) -> Result<()> {
+        let e = &mut self.epoch;
+        let r = &mut self.receipt;
+        require!(e.complete && !r.sol_refunded, Fault::Phase);
+        let due = e.due(r, e.remaining, 0)?;
+        e.refunded = add(e.refunded, due)?;
+        require!(e.refunded <= e.remaining, Fault::Math);
+        pay_budget(
+            &self.budget,
+            &self.authority,
+            &self.system_program,
+            e.id,
+            due,
+        )?;
+        r.sol_refunded = true;
+        Ok(())
+    }
+}
+#[derive(Accounts)]
+pub struct CloseReceipt<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub epoch: Account<'info, MiningEpoch>,
+    #[account(mut,close=authority,has_one=authority,seeds=[b"receipt",epoch.id.to_le_bytes().as_ref(),authority.key().as_ref()],bump)]
+    pub receipt: Account<'info, MiningReceipt>,
+}
+impl CloseReceipt<'_> {
+    pub fn finish(&mut self) -> Result<()> {
+        let e = &mut self.epoch;
+        let r = &self.receipt;
+        require!(
+            e.complete
+                && e.rebate_finalized
+                && r.sol_refunded
+                && e.due(r, e.principal, r.collected_principal_shares)? == 0
+                && e.due(
+                    r,
+                    accrued(e.weight, e.start_index, e.end_index)?,
+                    r.collected_rebate_shares
+                )? == 0,
+            Fault::Outstanding
+        );
+        e.outstanding = sub(e.outstanding, 1)?;
+        Ok(())
+    }
+}
+#[derive(Accounts)]
+pub struct CloseEpoch<'info> {
+    #[account(mut)]
+    pub payer: SystemAccount<'info>,
+    #[account(mut,has_one=payer,close=payer,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub epoch: Account<'info, MiningEpoch>,
+    #[account(mut,seeds=[b"epoch_sol",epoch.id.to_le_bytes().as_ref()],bump)]
+    pub budget: SystemAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+pub fn pay_budget<'a>(
+    budget: &AccountInfo<'a>,
+    to: &AccountInfo<'a>,
+    system_program: &Program<'a, System>,
+    id: u64,
+    amount: u64,
+) -> Result<()> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let bytes = id.to_le_bytes();
+    let (key, bump) = Pubkey::find_program_address(&[b"epoch_sol", &bytes], &ID);
+    require_keys_eq!(key, *budget.key);
+    invoke_signed(
+        &system::transfer(budget.key, to.key, amount),
+        &[budget.clone(), to.clone(), system_program.to_account_info()],
+        &[&[b"epoch_sol", &bytes, &[bump]]],
+    )?;
+    Ok(())
+}

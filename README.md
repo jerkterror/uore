@@ -1,5 +1,7 @@
 # uORE
 
+**Current local development** — [v0.3 Anchor workspace](anchor/README.md) implements epoch mining, classic SPL shares and continuous collection of funded rebates. Run `anchor/test-local.sh` for the offline rehearsal. The root builds described below are earlier experiments.
+
 uORE is a classic SPL token representing transferable shares in one ORE miner. The default build issues shares once and permanently revokes mint authority. This branch also contains a separate, opt-in experiment with continuous issuance.
 
 **Refining rewards increase the ORE backing per share.** If you hold 100 uORE and the net backing grows from 1 to 1.2 ORE per share, your wallet still holds 100 uORE. Your estimated claim grows from 100 to 120 ORE. The market price can differ, backing can fall, and individual exits are subject to ORE's fees and rounding.
