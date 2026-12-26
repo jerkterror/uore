@@ -3,6 +3,7 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use solana_program::{clock::Clock, pubkey};
+mod continuous;
 mod raydium;
 mod reset;
 use raydium::{Pool, CONFIG, CPMM, FEE};
@@ -33,11 +34,9 @@ fn fork(binary: &str, reset: bool) -> (LiteSVM, u64) {
     };
     let mut vm = LiteSVM::new();
     let loader = pubkey!("BPFLoaderUpgradeab1e11111111111111111111111");
-    let mut programs = vec![(4, ore_api::ID)];
+    let mut programs = vec![(4, ore_api::ID), (0, CPMM)];
     if reset {
         programs.extend([(11, entropy_api::ID), (13, ore_mint_api::ID)]);
-    } else {
-        programs.push((0, CPMM));
     }
     for (idx, key) in programs {
         let p = account(idx);
@@ -57,6 +56,8 @@ fn fork(binary: &str, reset: bool) -> (LiteSVM, u64) {
         vm.add_program(key, &d.data[45..]).unwrap();
     }
     let mut accounts = vec![
+        (2, CONFIG, CPMM),
+        (3, FEE, spl_token::ID),
         (6, MINT_ADDRESS, spl_token::ID),
         (7, TREASURY_ADDRESS, ore_api::ID),
         (8, treasury_tokens_address(), spl_token::ID),
@@ -73,8 +74,6 @@ fn fork(binary: &str, reset: bool) -> (LiteSVM, u64) {
                 solana_system_interface::program::ID,
             ),
         ]);
-    } else {
-        accounts.extend([(2, CONFIG, CPMM), (3, FEE, spl_token::ID)]);
     }
     for (idx, key, owner) in accounts {
         let a = account(idx);

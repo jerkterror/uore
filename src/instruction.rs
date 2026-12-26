@@ -31,6 +31,15 @@ pub enum Action {
     Sync,
     Redeem(Redemption),
     ClaimSol,
+    InitializePool,
+    FundRound { round: u64, lamports: u64 },
+    MineRound { round: u64 },
+    ExpireRound { round: u64 },
+    RecordCheckpoint { round: u64 },
+    FinalizeRound { round: u64 },
+    ClaimRoundSol { round: u64 },
+    CollectRound { round: u64 },
+    CloseRound { round: u64 },
 }
 
 pub struct Addresses {
@@ -39,6 +48,9 @@ pub struct Addresses {
     pub signer: Pubkey,
     pub bump: u8,
     pub mint: Pubkey,
+    /// Signs only the continuous build's checked SPL issuance.
+    pub issuer: Pubkey,
+    pub issuer_bump: u8,
 }
 
 fn writable(key: Pubkey) -> AccountMeta {
@@ -53,8 +65,12 @@ impl Addresses {
         let vault = Pubkey::find_program_address(&[b"vault"], &program).0;
         let (signer, bump) = Pubkey::find_program_address(&[b"signer", vault.as_ref()], &program);
         let mint = Pubkey::find_program_address(&[b"mint"], &program).0;
+        let (issuer, issuer_bump) =
+            Pubkey::find_program_address(&[b"issuer", mint.as_ref()], &program);
         Self {
             program,
+            issuer,
+            issuer_bump,
             vault,
             signer,
             bump,
@@ -64,6 +80,18 @@ impl Addresses {
 
     pub fn receipt(&self, owner: Pubkey) -> Pubkey {
         Pubkey::find_program_address(&[b"receipt", owner.as_ref()], &self.program).0
+    }
+
+    pub fn batch(&self, round: u64) -> Pubkey {
+        Pubkey::find_program_address(&[b"batch", &round.to_le_bytes()], &self.program).0
+    }
+
+    pub fn subscription(&self, round: u64, owner: Pubkey) -> Pubkey {
+        Pubkey::find_program_address(
+            &[b"subscription", &round.to_le_bytes(), owner.as_ref()],
+            &self.program,
+        )
+        .0
     }
 
     pub fn shares(&self, owner: Pubkey) -> Pubkey {
@@ -100,12 +128,16 @@ impl Addresses {
                 _ => writable(self.signer),
             },
             match action {
-                Action::Initialize | Action::Settle | Action::Redeem(_) => writable(self.mint),
+                Action::Initialize
+                | Action::InitializePool
+                | Action::Settle
+                | Action::FinalizeRound { .. }
+                | Action::Redeem(_) => writable(self.mint),
                 _ => readonly(self.mint),
             },
         ];
         match action {
-            Action::Initialize => accounts.extend([
+            Action::Initialize | Action::InitializePool => accounts.extend([
                 AccountMeta::new(wallet()?, true),
                 writable(self.shares(self.signer)),
                 writable(self.ore(self.signer)),
@@ -125,6 +157,54 @@ impl Addresses {
                 // ORE requires the same PDA in both the signer and authority slots.
                 accounts.extend(self.deploy(round).accounts.into_iter().skip(2));
             }
+            Action::FundRound { round, .. } => accounts.extend([
+                AccountMeta::new(wallet()?, true),
+                writable(self.subscription(round, wallet()?)),
+                writable(self.batch(round)),
+                readonly(BOARD_ADDRESS),
+                readonly(SYSTEM),
+            ]),
+            Action::MineRound { round } => {
+                accounts.extend(self.deploy(round).accounts.into_iter().skip(2));
+                accounts.push(writable(self.batch(round)));
+            }
+            Action::ExpireRound { round } => {
+                accounts.extend([writable(self.batch(round)), readonly(BOARD_ADDRESS)])
+            }
+            Action::RecordCheckpoint { round } | Action::FinalizeRound { round } => {
+                accounts.extend([
+                    writable(self.batch(round)),
+                    readonly(miner_pda(self.signer).0),
+                    readonly(automation_pda(self.signer).0),
+                    readonly(SYSTEM),
+                ]);
+                if matches!(action, Action::FinalizeRound { .. }) {
+                    accounts.extend([
+                        readonly(TREASURY_ADDRESS),
+                        writable(self.shares(self.signer)),
+                        readonly(TOKEN),
+                        readonly(self.issuer),
+                    ]);
+                }
+            }
+            Action::ClaimRoundSol { round } | Action::CollectRound { round } => {
+                accounts.extend([
+                    AccountMeta::new(wallet()?, true),
+                    writable(self.subscription(round, wallet()?)),
+                    writable(self.batch(round)),
+                ]);
+                if matches!(action, Action::CollectRound { .. }) {
+                    accounts.extend([
+                        writable(self.shares(self.signer)),
+                        writable(self.shares(wallet()?)),
+                        readonly(TOKEN),
+                    ]);
+                }
+            }
+            Action::CloseRound { round } => accounts.extend([
+                AccountMeta::new(wallet()?, true),
+                writable(self.batch(round)),
+            ]),
             Action::Settle => accounts.extend([
                 readonly(automation_pda(self.signer).0),
                 readonly(miner_pda(self.signer).0),
