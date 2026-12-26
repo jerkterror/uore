@@ -25,6 +25,11 @@ fn factor(t: &Treasury) -> Result<u128> {
 fn signer_bump() -> [u8; 1] {
     [Pubkey::find_program_address(&[b"miner_authority"], &ID).1]
 }
+fn controlled(account: &TokenAccount, authority: &[u8]) -> bool {
+    account.owner == Pubkey::find_program_address(&[authority], &ID).0
+        && account.delegate.is_none()
+        && account.close_authority.is_none()
+}
 
 #[derive(Accounts)]
 pub struct Vault<'info> {
@@ -46,7 +51,8 @@ pub struct Vault<'info> {
     pub issuer: UncheckedAccount<'info>,
     #[account(mut,seeds=[b"mint"],bump,mint::authority=issuer,mint::decimals=TOKEN_DECIMALS,constraint=mint.freeze_authority.is_none())]
     pub mint: Box<Account<'info, Mint>>,
-    #[account(mut,seeds=[b"rebates"],bump,token::mint=mint)]
+    #[account(mut,seeds=[b"rebates"],bump,token::mint=mint,
+        constraint=controlled(&rebates,b"rebate_authority"))]
     pub rebates: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
 }
@@ -176,18 +182,18 @@ impl Deploy<'_> {
         );
         let auth = v.authority.key();
         let reserve = v.authority.lamports();
-        let (returned, extra) = if v.miner.data_is_empty() {
+        let rent = Rent::get()?;
+        let (returned, deployed, extra) = if v.miner.data_is_empty() {
             (
                 0,
-                add(
-                    Rent::get()?.minimum_balance(8 + size_of::<Miner>()),
-                    CHECKPOINT_FEE,
-                )?,
+                0,
+                add(rent.minimum_balance(8 + size_of::<Miner>()), CHECKPOINT_FEE)?,
             )
         } else {
             let m = miner(&v.miner, auth)?;
             (
                 m.lifetime_returned_sol,
+                m.lifetime_deployed,
                 if m.checkpoint_fee == 0 {
                     CHECKPOINT_FEE
                 } else {
@@ -224,12 +230,16 @@ impl Deploy<'_> {
             m.round_id == id
                 && m.checkpoint_id == p.last_settled
                 && m.sol == [gross / 25; 25]
+                && m.lifetime_deployed == add(deployed, gross)?
                 && m.ore_unrefined == p.unrefined
                 && m.lifetime_returned_sol == returned,
             Fault::Native
         );
+        // Keep the authority alive even if a checkpoint returns a tiny amount
+        // of SOL. Rent and fees are always paid from outside the epoch.
         require!(
-            sub(reserve, v.authority.lamports())? <= extra,
+            sub(reserve, v.authority.lamports())? <= extra
+                && v.authority.lamports() >= rent.minimum_balance(0),
             Fault::Budget
         );
         let round = read::<ore_api::state::Round>(&self.round)?;
@@ -246,6 +256,7 @@ impl Deploy<'_> {
             .deployed
             .checked_add(gross as u128)
             .ok_or(error!(Fault::Math))?;
+        e.check_custody(self.budget.lamports(), rent.minimum_balance(0))?;
         msg!("deployed {} {}", id, gross);
         Ok(())
     }
@@ -305,15 +316,15 @@ impl Checkpoint<'_> {
 pub struct Settle<'info> {
     #[account(mut,seeds=[b"permanent"],bump,token::mint=vault.mint,
         constraint=permanent.amount>=vault.protocol.locked,
-        constraint=permanent.owner==Pubkey::find_program_address(&[b"permanent_authority"],&ID).0,
-        constraint=permanent.delegate.is_none() && permanent.close_authority.is_none())]
+        constraint=controlled(&permanent,b"permanent_authority"))]
     pub permanent: Account<'info, TokenAccount>,
     pub vault: Vault<'info>,
     #[account(mut,seeds=[b"epoch",epoch.id.to_le_bytes().as_ref()],bump)]
     pub epoch: Account<'info, MiningEpoch>,
     #[account(mut,seeds=[b"epoch_sol",epoch.id.to_le_bytes().as_ref()],bump)]
     pub budget: SystemAccount<'info>,
-    #[account(mut,seeds=[b"principal"],bump,token::mint=vault.mint)]
+    #[account(mut,seeds=[b"principal"],bump,token::mint=vault.mint,
+        constraint=controlled(&principal,b"principal_authority"))]
     pub principal: Account<'info, TokenAccount>,
     pub system_program: Program<'info, System>,
 }
@@ -340,6 +351,7 @@ impl Settle<'_> {
         );
         let old_u = p.unrefined;
         let won = sub(m.ore_unrefined, old_u)?;
+        let cutoff_weight = p.cutoff_weight;
         let mut issued = 0;
         if won == 0 {
             // An expired checkpoint may advance only the round ID. Do not
@@ -391,6 +403,10 @@ impl Settle<'_> {
             }
         }
         let live = Snapshot::read(slot, &m, &t, v.mint.supply)?;
+        // The checkpoint factor is historic. Its timestamp relative to an
+        // expiry is unknown, so both segments of this observation use the
+        // same pre-expiry cap denominator. Only the live factor closes it.
+        v.protocol.cutoff_weight = cutoff_weight;
         v.fund(&t, live, true)?;
         if returned > 0 {
             invoke_signed(
@@ -408,6 +424,7 @@ impl Settle<'_> {
             .checked_add(returned as u128)
             .ok_or(error!(Fault::Math))?;
         e.remaining = add(e.remaining, returned)?;
+        e.check_custody(self.budget.lamports(), 0)?;
         let p = &mut v.protocol;
         if !e.recovering && (e.id <= p.recovery_through || p.stalled(e, clock.unix_timestamp)?) {
             // A late native result cannot revive a timed-out mining commitment.
@@ -548,10 +565,13 @@ impl Redeem<'_> {
             amount,
         )?;
         let post = miner(&v.miner, v.authority.key())?;
+        let treasury_after = read::<Treasury>(&v.treasury)?;
         require!(
             post.ore_unrefined == sub(s.unrefined, q.unrefined)?
                 && post.ore_refined == sub(s.refined, q.refined)?
-                && post.rewards_factor == t.rewards_factor,
+                && post.rewards_factor == t.rewards_factor
+                && treasury_after.total_unrefined == sub(t.total_unrefined, q.unrefined)?
+                && treasury_after.total_refined == add(sub(t.total_refined, q.refined)?, q.fee)?,
             Fault::Native
         );
         // Preserve the *pre-fee* factor. Only the remaining U earns the fee,

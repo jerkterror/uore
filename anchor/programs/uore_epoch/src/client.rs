@@ -14,6 +14,11 @@ pub fn receipt(id: u64, owner: Pubkey) -> Pubkey {
 
 #[derive(Default, Debug)]
 pub struct Positions {
+    /// Lamports due now, excluding unresolved deployments and earlier refunds.
+    pub refundable_sol: u64,
+    pub refund_epochs: Vec<u64>,
+    /// Opening recovery can freeze other commitments. Require a separate action.
+    pub recoverable_epochs: Vec<u64>,
     pub available_principal: u64,
     pub claimable_mining_rewards: u64,
     pub active_weight: u64,
@@ -33,6 +38,15 @@ pub fn summary(
     let mut seen = std::collections::BTreeSet::new();
     for &(e, r) in rows {
         require!(r.authority == owner && seen.insert(e.id), Fault::Phase);
+        if e.complete || e.recovering {
+            let due = e.due(r, e.remaining, r.refunded_sol)?;
+            if due != 0 {
+                out.refundable_sol = add(out.refundable_sol, due)?;
+                out.refund_epochs.push(e.id);
+            }
+        } else if e.committed > 0 && (e.id <= p.recovery_through || p.stalled(e, now)?) {
+            out.recoverable_epochs.push(e.id);
+        }
         out.available_principal = add(
             out.available_principal,
             e.due(r, e.principal, r.collected_principal_shares)?,
@@ -57,6 +71,35 @@ pub fn summary(
         out.claimable_mining_rewards = add(out.claimable_mining_rewards, due)?;
     }
     Ok(out)
+}
+
+/// Open recovery separately from payment. Reread the epoch before requesting a refund.
+pub fn recover_instruction(id: u64) -> Instruction {
+    Instruction {
+        program_id: ID,
+        accounts: accounts::Recover {
+            protocol: pda(&[b"protocol"]),
+            epoch: epoch(id),
+        }
+        .to_account_metas(None),
+        data: instruction::RecoverUnspentCapital {}.data(),
+    }
+}
+
+/// Anyone can pay the fee. The receipt and destination use the same beneficiary.
+pub fn refund_instruction(id: u64, beneficiary: Pubkey) -> Instruction {
+    Instruction {
+        program_id: ID,
+        accounts: accounts::Refund {
+            authority: beneficiary,
+            epoch: epoch(id),
+            budget: pda(&[b"epoch_sol", &id.to_le_bytes()]),
+            receipt: receipt(id, beneficiary),
+            system_program: solana_system_interface::program::ID,
+        }
+        .to_account_metas(None),
+        data: instruction::ClaimSolRefund {}.data(),
+    }
 }
 #[derive(Copy, Clone)]
 pub enum Action {

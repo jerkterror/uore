@@ -286,8 +286,10 @@ impl Protocol {
                 require!(q < backing, Fault::Math);
                 minted = narrow(q as u128 * supply as u128 / (backing - q) as u128)?;
             }
-            // A gratuitous dust-only sync must not consume the next paid observation.
-            if minted == 0 && !mandatory {
+            // Preserve dust across ordinary polls. The first live observation
+            // after expiry must finish the cutoff even with zero income, or
+            // future income could still be capped against expired weights.
+            if minted == 0 && !mandatory && self.cutoff_weight == 0 {
                 return Ok(0);
             }
             let numerator = minted as u128 * UNIT + self.remainder as u128;

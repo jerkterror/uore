@@ -1,5 +1,8 @@
 //! Disposable local bank. Load public programs and accounts, then set an
-//! artificial mining schedule, reset results and refining-factor movements.
+//! artificial mining schedule. Exercise a native reset with local Entropy
+//! inputs, then branch into controlled awards and refining-factor movements.
+#[path = "fork/native_reset.rs"]
+mod native_reset;
 use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
 use anchor_spl::token::{spl_token, ID as TOKEN};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -148,6 +151,10 @@ fn fork() -> LiteSVM {
     vm.set_account(program_data(uore_epoch::ENTROPY), account(12))
         .unwrap();
     vm.add_program(ore_api::ID, &account(5).data[45..]).unwrap();
+    vm.add_program(entropy_api::ID, &account(12).data[45..])
+        .unwrap();
+    vm.add_program(ore_mint_api::ID, &account(14).data[45..])
+        .unwrap();
     vm.add_program_from_file(ID, "../../target/deploy/uore_epoch.so")
         .unwrap();
     for (n, key) in [
@@ -156,6 +163,9 @@ fn fork() -> LiteSVM {
         (8, ata(&TREASURY_ADDRESS, &MINT_ADDRESS)),
         (9, BOARD_ADDRESS),
         (10, CONFIG_ADDRESS),
+        (15, VAR_ADDRESS),
+        (16, ore_mint_api::state::authority_pda().0),
+        (17, ADMIN_FEE_COLLECTOR),
     ] {
         vm.set_account(key, account(n)).unwrap();
     }
@@ -320,18 +330,7 @@ fn lifecycle() {
         )
     };
     let collect = |id, action| batches(user, shares, &[id], action).remove(0).remove(0);
-    let refund = |id| {
-        instruction(
-            a::Refund {
-                system_program: SYSTEM,
-                authority: user,
-                epoch: epoch(id),
-                budget: budget(id),
-                receipt: receipt(id, user),
-            },
-            ix::ClaimSolRefund {},
-        )
-    };
+    let refund = |id| refund_instruction(id, user);
     let close = |id| {
         instruction(
             a::CloseReceipt {
@@ -387,15 +386,7 @@ fn lifecycle() {
     }
     run(&mut vm, &bob, commit(1, bob.pubkey(), 1_000_000_000), false);
     let mut halted = vm.clone();
-    let recover = |id| {
-        instruction(
-            a::Recover {
-                protocol: v.protocol,
-                epoch: epoch(id),
-            },
-            ix::RecoverUnspentCapital {},
-        )
-    };
+    let recover = recover_instruction;
     // Native board movement and empty syncs are not mining progress.
     let mark = || {
         instruction(
@@ -435,6 +426,34 @@ fn lifecycle() {
     let first = genesis + 1000;
     board(&mut vm, first);
     time(&mut vm, 10_000);
+    native_reset::rehearse(
+        vm.clone(),
+        &alice,
+        deploy(1, first),
+        checkpoint(first),
+        settle(1),
+    );
+    // Native rent and checkpoint fees alone would drain the authority.
+    // Require an external reserve and roll back the entire deployment.
+    let mut underfunded = vm.clone();
+    let mut reserve = underfunded.get_account(&auth).unwrap();
+    reserve.lamports =
+        underfunded.minimum_balance_for_rent_exemption(8 + size_of::<Miner>()) + CHECKPOINT_FEE;
+    underfunded.set_account(auth, reserve).unwrap();
+    run(&mut underfunded, &bob, deploy(1, first), false);
+    assert_eq!(
+        underfunded.get_balance(&budget(1)),
+        vm.get_balance(&budget(1))
+    );
+    assert!(underfunded.get_account(&v.miner).is_none());
+    assert_eq!(
+        decoded::<Protocol>(&underfunded, v.protocol).deployed_round,
+        0
+    );
+    underfunded
+        .airdrop(&auth, vm.minimum_balance_for_rent_exemption(0))
+        .unwrap();
+    run(&mut underfunded, &bob, deploy(1, first), true);
     run(&mut vm, &alice, deploy(1, first), true);
     let deployed = get::<Miner>(&vm, v.miner);
     assert_eq!(
@@ -444,6 +463,40 @@ fn lifecycle() {
     run(&mut vm, &alice, deploy(1, first), false);
     run(&mut vm, &alice, checkpoint(first), false);
     run(&mut vm, &alice, settle(1), false);
+    // Board movement without an outcome can make native checkpoint succeed
+    // without advancing the miner. Keep the round pending until proof exists.
+    let mut unresolved = vm.clone();
+    board(&mut unresolved, first + 1);
+    run(
+        &mut unresolved,
+        &bob,
+        sdk::checkpoint(bob.pubkey(), auth, first),
+        true,
+    );
+    assert_ne!(get::<Miner>(&unresolved, v.miner).checkpoint_id, first);
+    run(&mut unresolved, &alice, checkpoint(first), false);
+    run(&mut unresolved, &bob, settle(1), false);
+    run(&mut unresolved, &bob, deploy(1, first + 1), false);
+    // A confirmed closed account is different. Only the native checkpoint
+    // ID advances. No SOL donation is credited as a return or as more budget.
+    unresolved
+        .set_account(round_pda(first).0, Account::default())
+        .unwrap();
+    unresolved.airdrop(&auth, 1_000_000_000).unwrap();
+    unresolved.airdrop(&budget(1), 1_000_000_000).unwrap();
+    run(&mut unresolved, &alice, checkpoint(first), true);
+    run(&mut unresolved, &bob, settle(1), true);
+    let closed = decoded::<MiningEpoch>(&unresolved, epoch(1));
+    assert_eq!(
+        (closed.returned, closed.principal, supply(&unresolved)),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        closed.remaining,
+        decoded::<MiningEpoch>(&vm, epoch(1)).remaining
+    );
+    run(&mut unresolved, &bob, settle(1), false);
+    run(&mut unresolved, &bob, deploy(1, first + 1), true);
     let mut atom = vm.clone();
     reset(&mut atom, first, 1);
     run(&mut atom, &alice, checkpoint(first), true);
@@ -489,7 +542,35 @@ fn lifecycle() {
     run(&mut vm, &alice, checkpoint(first), true);
     run(&mut vm, &alice, checkpoint(first), true);
     run(&mut vm, &alice, sync(), false);
+    // Canonical addresses alone are insufficient for issuance. Check that
+    // each SPL account still records the intended PDA as token owner.
+    for key in [v.rebates, principal, permanent] {
+        let mut inconsistent = vm.clone();
+        let mut account = inconsistent.get_account(&key).unwrap();
+        let mut state = spl_token::state::Account::unpack(&account.data).unwrap();
+        state.owner = Pubkey::new_unique();
+        spl_token::state::Account::pack(state, &mut account.data).unwrap();
+        inconsistent.set_account(key, account).unwrap();
+        run(&mut inconsistent, &bob, settle(1), false);
+        assert_eq!(supply(&inconsistent), 0);
+    }
+    let mut donated = vm.clone();
+    donated.airdrop(&auth, 20_000_000).unwrap();
+    donated.airdrop(&budget(1), 30_000_000).unwrap();
+    run(&mut donated, &bob, settle(1), true);
     run(&mut vm, &alice, settle(1), true);
+    assert_eq!(
+        decoded::<MiningEpoch>(&donated, epoch(1)).remaining,
+        decoded::<MiningEpoch>(&vm, epoch(1)).remaining
+    );
+    assert_eq!(
+        donated.get_balance(&auth).unwrap(),
+        vm.get_balance(&auth).unwrap() + 20_000_000
+    );
+    assert_eq!(
+        donated.get_balance(&budget(1)).unwrap(),
+        vm.get_balance(&budget(1)).unwrap() + 30_000_000
+    );
     run(&mut vm, &alice, settle(1), false);
     assert_eq!(supply(&vm), 9 * ONE_ORE);
     assert_eq!(decoded::<MiningEpoch>(&vm, epoch(1)).weight, 0);
@@ -607,6 +688,21 @@ fn lifecycle() {
     assert_eq!(balance(&vm, destination), 0);
     run(&mut vm, &alice, redeem(500, 1), true);
     assert_eq!(balance(&vm, destination), 45 * ONE_ORE / 100);
+    // Previously received ORE sent back to the temporary account remains
+    // excluded from both the output floor and the next holder's payout.
+    let mut donated_ore = vm.clone();
+    let unsolicited =
+        spl_token::instruction::transfer(&TOKEN, &destination, &temporary, &user, &[], 7).unwrap();
+    run(&mut donated_ore, &alice, unsolicited, true);
+    let previous = balance(&donated_ore, destination);
+    let mut clean = vm.clone();
+    run(&mut clean, &alice, redeem(500, 1), true);
+    let amount = balance(&clean, destination) - balance(&vm, destination);
+    run(&mut donated_ore, &alice, redeem(500, amount + 1), false);
+    run(&mut donated_ore, &alice, redeem(500, amount), true);
+    assert_eq!(balance(&donated_ore, temporary), 7);
+    assert_eq!(balance(&donated_ore, destination), previous + amount);
+    assert_eq!(supply(&donated_ore), supply(&clean));
     gain(&mut vm);
     reset(&mut vm, first + 1, 5 * ONE_ORE);
     run(
@@ -721,6 +817,13 @@ fn lifecycle() {
         offline.set_account(key, Account::default()).unwrap();
     }
     run(&mut offline, &bob, recover(2), true);
+    let mut wrong_recipient = refund(2);
+    wrong_recipient.accounts[0].pubkey = bob.pubkey();
+    run(&mut offline, &bob, wrong_recipient, false);
+    let mut wrong_budget = refund(2);
+    wrong_budget.accounts[2].pubkey = budget(3);
+    run(&mut offline, &bob, wrong_budget, false);
+    assert_eq!(decoded::<MiningEpoch>(&offline, epoch(2)).refunded, 0);
     run(&mut offline, &bob, refund(2), true);
     run(&mut offline, &alice, refund(2), false);
     run(&mut offline, &bob, recover(3), true);
@@ -801,6 +904,52 @@ fn lifecycle() {
     run(&mut next, &bob, finalize(2, None), false);
     run(&mut next, &bob, finalize(2, Some(epoch(1))), true);
     assert_eq!(decoded::<MiningEpoch>(&next, epoch(1)).next, 2);
+    // A delayed settlement can have two reward observations. A checkpoint
+    // before the deadline is not proof that later income all came after it.
+    let mut late = next.clone();
+    let deadline = 10_000 + TERM;
+    time(&mut late, deadline - 1);
+    run(&mut late, &alice, collect(2, Action::CollectAll), true);
+    let bps = balance(&late, shares) * 10_000 / supply(&late);
+    run(&mut late, &alice, redeem(bps as u16, 1), true);
+    run(&mut late, &bob, sync(), true);
+    run(&mut late, &alice, init(4), true);
+    run(&mut late, &alice, commit(4, user, MIN_COMMITMENT), true);
+    let fourth = second + 2000;
+    board(&mut late, fourth);
+    run(&mut late, &bob, deploy(4, fourth), true);
+    reset(&mut late, fourth, ONE_ORE / 10);
+    run(&mut late, &alice, checkpoint(fourth), true);
+    gain(&mut late);
+    let before = decoded::<Protocol>(&late, v.protocol);
+    time(&mut late, deadline);
+    run(
+        &mut late,
+        &alice,
+        instruction(
+            a::Expire {
+                protocol: v.protocol,
+                epoch: epoch(1),
+            },
+            ix::FinalizeRebate {},
+        ),
+        true,
+    );
+    run(&mut late, &bob, settle(4), true);
+    let after_late = decoded::<Protocol>(&late, v.protocol);
+    let live = uore::accounting::Snapshot::read(
+        1,
+        &get::<Miner>(&late, v.miner),
+        &get::<Treasury>(&late, TREASURY_ADDRESS),
+        supply(&late),
+    )
+    .unwrap();
+    let income = (live.refined - before.recognized_refined) as u128;
+    let max = income * after_late.active_weight as u128 / (5 * before.active_weight as u128);
+    let funded = after_late.funded - before.funded;
+    assert!(funded > 0 && max < income / 5);
+    assert!(funded * live.backing as u128 <= max * live.supply as u128);
+    assert_eq!(after_late.cutoff_weight, 0);
     time(&mut next, 10_000 + TERM);
     run(
         &mut next,

@@ -132,6 +132,74 @@ fn aggregate_conservation_randomized() {
         assert_eq!(paid, portion(e.rewards(&p, 201).unwrap(), a, 100).unwrap());
     }
 }
+
+#[test]
+fn overlapping_epochs_conserve_the_funded_vault_across_turnover() {
+    let mut p = Protocol::default();
+    let mut epochs = Vec::<MiningEpoch>::new();
+    let mut paid = Vec::<u64>::new();
+    let mut supply = 200 * RESERVE;
+    let mut refined = 0;
+    let mut factor = 0;
+    let mut cursor = 0;
+    let mut seed = 71_u64;
+    let mut draw = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for step in 0..256 {
+        let now = step * (TERM / 16);
+        let prior_weight = p.active_weight;
+        while p.head != 0 && now >= p.head_expiry {
+            p.expire(&mut epochs[cursor], now).unwrap();
+            cursor += 1;
+        }
+        let gain = draw() % RESERVE;
+        refined += gain;
+        factor += draw() as u128 % (FACTOR / 8);
+        let backing = 200 * RESERVE + refined;
+        let minted = p.fund(now, factor, refined, backing, supply, true).unwrap();
+        supply += minted;
+        if prior_weight > 0 {
+            let cap = gain as u128 * p.active_weight as u128 / (5 * prior_weight as u128);
+            assert!(minted as u128 * backing as u128 <= cap * supply as u128);
+        } else {
+            assert_eq!(minted, 0);
+        }
+        if step < 240 {
+            let mut e = epoch_with(step as u64 + 1, draw() % (25 * RESERVE) + 1);
+            p.activate(&mut e, epochs.last_mut(), now).unwrap();
+            assert_eq!(e.rewards(&p, now).unwrap(), 0);
+            epochs.push(e);
+            paid.push(0);
+        }
+        let mut accrued = 0u128;
+        for (e, claimed) in epochs.iter().zip(&mut paid) {
+            let total = e.rewards(&p, now).unwrap();
+            accrued += total as u128;
+            let r = MiningReceipt {
+                epoch_id: e.id,
+                committed_sol: 37,
+                ..Default::default()
+            };
+            *claimed += e.due(&r, total, *claimed).unwrap();
+            assert_eq!(*claimed, portion(total, 37, 100).unwrap());
+            assert!(*claimed + portion(total, 63, 100).unwrap() <= total);
+        }
+        assert!(accrued <= p.funded);
+    }
+    assert_eq!(cursor, epochs.len());
+    assert_eq!((p.head, p.active_weight), (0, 0));
+    // Under these weights (< UNIT), each membership change leaves less
+    // than one raw share in index dust, plus less than one per epoch.
+    let final_shares: u128 = epochs
+        .iter()
+        .map(|e| e.rewards(&p, i64::MAX).unwrap() as u128)
+        .sum();
+    assert!(p.funded - final_shares < 256 + epochs.len() as u128);
+}
 #[test]
 fn dust_only_sync_does_not_consume_interval() {
     let mut p = Protocol::default();
@@ -381,6 +449,41 @@ fn cutoff_batches_preserve_original_cap() {
         a.rewards(&p, i64::MAX).unwrap() + b.rewards(&p, i64::MAX).unwrap(),
         0
     );
+}
+
+#[test]
+fn post_expiry_sync_with_no_payout_closes_only_the_cutoff_interval() {
+    for dust in [0, 1, 9] {
+        let mut p = Protocol::default();
+        let mut old = epoch_with(1, 90);
+        let mut live = epoch_with(2, 10);
+        p.activate(&mut old, None, 0).unwrap();
+        p.activate(&mut live, Some(&mut old), 100).unwrap();
+        p.expire(&mut old, TERM).unwrap();
+        assert_eq!(p.cutoff_weight, 100);
+
+        // At most 10% of the old 20% cap is eligible up to this observation.
+        // Even if that rounds to zero, the next interval belongs to live alone.
+        let f = FACTOR * dust as u128 / 10;
+        assert_eq!(p.fund(TERM, f, dust, 1000 + dust, 1000, false).unwrap(), 0);
+        assert_eq!(
+            (p.cutoff_weight, p.factor, p.recognized_refined),
+            (0, f, dust)
+        );
+        let n = p
+            .fund(
+                TERM + 1,
+                f + 2 * FACTOR,
+                dust + 100,
+                1100 + dust,
+                1000,
+                false,
+            )
+            .unwrap();
+        assert_eq!(n, 20 * 1000 / (1080 + dust));
+        assert_eq!(live.rewards(&p, TERM + 1).unwrap(), n);
+        assert_eq!(old.rewards(&p, i64::MAX).unwrap(), 0);
+    }
 }
 #[test]
 fn frequent_sync_bounds_and_maximum_issuance() {

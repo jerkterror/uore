@@ -1,5 +1,24 @@
 use super::*;
 
+impl MiningEpoch {
+    /// Reconcile the participant ledger against cumulative native flows.
+    /// Remaining includes refunds already delivered. Excess SOL in the PDA
+    /// (including donations) never increases a participant's entitlement.
+    pub fn check_custody(&self, lamports: u64, rent_floor: u64) -> Result<()> {
+        let net = self
+            .deployed
+            .checked_sub(self.returned)
+            .ok_or(error!(Fault::Budget))?;
+        let unpaid = sub(self.remaining, self.refunded)?;
+        require!(
+            net == u128::from(sub(self.committed, self.remaining)?)
+                && lamports >= add(rent_floor, unpaid)?,
+            Fault::Budget
+        );
+        Ok(())
+    }
+}
+
 #[derive(Accounts)]
 pub struct Initialize<'info> {
     #[account(mut)]
@@ -139,7 +158,7 @@ impl Commit<'_> {
         self.receipt.authority = self.authority.key();
         self.receipt.committed_sol = amount;
         self.receipt.epoch_id = e.id;
-        Ok(())
+        e.check_custody(self.budget.lamports(), Rent::get()?.minimum_balance(0))
     }
 }
 #[derive(Accounts)]
@@ -276,7 +295,8 @@ impl Refund<'_> {
             due,
         )?;
         r.refunded_sol = add(r.refunded_sol, due)?;
-        Ok(())
+        // Emergency refunds must not require any new operating reserve.
+        e.check_custody(self.budget.lamports(), 0)
     }
 }
 #[derive(Accounts)]
