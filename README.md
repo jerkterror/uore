@@ -1,6 +1,8 @@
 # uORE
 
-uORE is a classic SPL token representing transferable shares in one ORE miner. A subscription funds a bounded set of mining rounds. At settlement the vault issues shares once and permanently revokes mint authority.
+**Current local development** — [v0.3 Anchor workspace](anchor/README.md) implements epoch mining, classic SPL shares and continuous collection of funded rebates. Run `anchor/test-local.sh` for the offline rehearsal. The root builds described below are earlier experiments.
+
+uORE is a classic SPL token representing transferable shares in one ORE miner. The default build issues shares once and permanently revokes mint authority. This branch also contains a separate, opt-in experiment with continuous issuance.
 
 **Refining rewards increase the ORE backing per share.** If you hold 100 uORE and the net backing grows from 1 to 1.2 ORE per share, your wallet still holds 100 uORE. Your estimated claim grows from 100 to 120 ORE. The market price can differ, backing can fall, and individual exits are subject to ORE's fees and rounding.
 
@@ -8,7 +10,56 @@ The vault divides live net backing by outstanding share supply to estimate ORE p
 
 **Local testing only.** The default build uses synthetic slots. The optional pilot build is for a single-sponsor rehearsal. No public deployment, independently audited release, verified production binary or approved launch configuration exists. Do not send funds.
 
-## Run the prototype
+## Continuous issuance experiment
+
+```sh
+scripts/test-continuous.sh
+# Repeat with the same captured programs and accounts
+FORK_JSON=target/fork/mainnet.json scripts/test-continuous.sh
+```
+
+The [fork test](tests/fork/continuous.rs) builds with `--features continuous` into `target/continuous`. It reads finalized public accounts once and runs transactions locally in LiteSVM. The starting round, users, competition, entropy inputs and an external miner's allocation are fixtures. The captured Entropy, ORE Mint and ORE programs execute the resets, checkpoints, fee distributions and claims.
+
+One participant pairs some of their redemption proceeds with uORE in a local Raydium CPMM pool. The test checks reserves, LP balances and identical swap output across the second issuance and sync. In a separate run it withdraws all available liquidity, consolidates and redeems all wallet shares, then issues again with only Raydium's 100 raw uORE units outstanding. At that scale a few base units of rounding can visibly change the rate used for the next issuance.
+
+This build requires a new program ID and initializes only before slot 100. A dedicated program-derived address (PDA) retains mint authority for subsequent rounds. It is separate from the signer that controls the miner. There is no freeze authority or instruction to mint an arbitrary amount. The existing pilot, earlier test mints and vault accounts cannot be reused. Rebuild clients for the additional read-only issuer in `FinalizeRound`.
+
+The continuous issuer signs only the checked SPL mint into share escrow in [round finalization](src/processor/rounds.rs). The program validates the checkpoint, live mint authority, supply and escrow balance. It verifies the resulting supply and escrow increases against the computed issuance. The issuer is absent from mining and redemption calls. Both PDAs are controlled by the same program, so upgrade control remains a trust assumption.
+
+### One miner, one mint, separate SOL per round
+
+| Operation | Rule |
+| --- | --- |
+| `InitializePool` | Create one vault, one signer, one share mint and the two classic SPL escrow accounts. |
+| `FundRound` | During an open ORE round, subscribe SOL to the immediately following round. Each receipt is keyed by wallet and target round. |
+| `MineRound` | Deploy once into the target round. A later round can accept funding while the prior round is mining. Deployments are sequential. |
+| `ExpireRound` | A missed deployment becomes refundable after the target ends, the board passes it or the local deployment deadline elapses. Funds never roll over automatically. |
+| ORE checkpoint | Any caller may checkpoint the miner directly through ORE. Verify the miner and checkpoint IDs. A transaction can succeed without progressing the checkpoint. |
+| `RecordCheckpoint` | Optionally reconcile actual new unrefined ORE and returned SOL before issuance. Repeating this step cannot transfer SOL twice. |
+| `FinalizeRound` | Anyone can record and finalize together. Price the award, mint once into escrow and save the post-issuance snapshot atomically. |
+| `Sync` and `Redeem` | Use live backing and supply before checkpoint or after finalization. Once ORE checkpoints, both wait for finalization. Sync alone never mints. |
+| `ClaimRoundSol` | The depositor can withdraw available SOL after deployment, even before checkpoint. The receipt tracks prior payments. |
+| `CollectRound` and `CloseRound` | Collect remaining SOL and shares. After every receipt closes and totals reconcile, the first depositor can recover the batch account rent. |
+
+Each round has a minimum of 0.1 SOL, a cap of 1 SOL, at most 64 receipts and a minimum contribution of 0.01 SOL. The local strategy spends 0.001 SOL on each of 25 squares with a 0.035 SOL gross debit limit including miner costs. The deployment deadline is 1,200 slots after the funding round's scheduled end. Each batch account holds its own SOL. The signer stages only the capped budget for the ORE call.
+
+### Pricing and exits
+
+[Admission accounting](src/continuous.rs) values the incumbent position and the combined position at the same live reward factor. For the incumbent calculation, remove the new award from both the miner and global unrefined balances. Preserve settled refining rewards and calculate pending rewards on the remaining old principal. This accounts for the fee exception when no global unrefined ORE would remain.
+
+```text
+award = checkpointed unrefined − remaining old unrefined
+increment = combined net backing − incumbent net backing
+new shares = floor(increment × live supply / incumbent net backing)
+```
+
+An empty miner starts at one raw share per net ORE base unit. No award means no issuance. A positive increment worth less than one raw share rounds down to zero. Cumulative contribution intervals split the issuance and refunds independently. Uncollected shares count toward supply immediately.
+
+The [redemption path](src/processor/active.rs) uses the same basis-point exits and holder protections in both builds. During mining, a successful exit also updates remaining old principal. A clean full exit permits a fresh issuance. Destroying all shares outside redemption can strand the miner. A pending batch can still recover available SOL through `RecordCheckpoint` and `ClaimRoundSol`.
+
+This pricing rule targets current net redemption value per share. It does not price future yield. Direct burns, tiny balances, an impaired position or an incompatible ORE upgrade can prevent fair issuance or delay exits. Independent review of these cases and the ongoing mint authority is required before considering a funded release.
+
+## Run the fixed-issuance prototype
 
 The standard build uses classic SPL Token with 11 decimals and needs no feature flags. The earlier `classic-shares` flag remains accepted for existing build commands.
 

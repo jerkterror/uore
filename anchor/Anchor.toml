@@ -1,0 +1,6 @@
+[programs.localnet]
+uore_epoch = "ARusD1bDr3TwcYe3Z8Mif3AQYiah3gLvUNCH6znUxX72"
+
+[provider]
+cluster = "Localnet"
+wallet = "~/.config/solana/id.json"
