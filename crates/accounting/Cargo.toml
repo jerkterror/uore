@@ -1,0 +1,16 @@
+[package]
+name = "liquore-accounting"
+version = "0.3.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ore-api = "=3.9.2"
+solana-program = "=2.3.0"
+
+[dev-dependencies]
+bytemuck = "1"
+steel = "=4.0.9"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
