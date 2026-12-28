@@ -1,1 +1,17 @@
-/target/
+# Build products and local validators
+target/
+.anchor/
+test-ledger/
+node_modules/
+
+# Local RPC captures, operator journals and credentials
+.local/
+.env
+.env.*
+*.key
+*.pem
+*-keypair.json
+*-wallet.json
+**/attempts.json
+**/attempts.tmp
+**/lease
