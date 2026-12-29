@@ -2,13 +2,15 @@
 
 [Overview](../README.md) · [Build and test](development.md) · [Anchor entry points](../programs/uore_epoch/src/lib.rs)
 
-This guide describes the local `uore_epoch` 0.3 program and its Rust clients. The numbers below are the settings in this source tree. They do not imply a launch, a deployed council, an approved risk limit or an audited release.
+This guide describes the local `uore_epoch` 0.3 program, its Rust clients and the [TypeScript SDK](../sdk/README.md). The numbers below are the settings in this source tree. They do not imply a launch, a deployed council, an approved risk limit or an audited release.
+
+A **mining day** spans 1,100 consecutive native ORE rounds, usually about 24 hours. The program and SDK call this interval an `epoch`. Solana epoch boundaries and calendar dates have no effect on it.
 
 | If you want to check | Start here |
 | --- | --- |
 | What a share buys and what stays with the miner | [Ownership](#ownership) · [Redemption](#redemption) |
 | Who holds each asset and who can sign | [Account map](#account-map) · [Initialization](#initialization) · [Upgrades and trust](#upgrades-and-trust) |
-| How spending and issuance work | [Mining epochs](#mining-epochs) · [Round execution](#round-execution) · [Share pricing](#share-pricing) |
+| How spending and issuance work | [Mining days](#mining-days) · [Round execution](#round-execution) · [Share pricing](#share-pricing) |
 | Where rewards and refunds come from | [Mining rewards](#mining-rewards) · [Collection and refunds](#collection-and-refunds) |
 | What happens if mining stops | [Capacity and recovery](#capacity-and-recovery) · [Keepers](#keepers) |
 | How to integrate or review the program | [Wallet transactions](#wallet-transactions) · [Instruction reference](#instruction-reference) · [Review checklist](#review-checklist) |
@@ -22,13 +24,13 @@ Two records serve different purposes.
 | Record | Belongs to | Rights |
 | --- | --- | --- |
 | A liquORE balance | Current SPL token holder | Transfer shares or burn a supported quantity for a native ORE claim against the pool |
-| An epoch receipt | Original participant | Collect that epoch’s share of mining output, funded mining rewards and unused SOL, less previous payments |
+| A mining receipt | Original participant | Collect that mining day’s share of mining output, funded mining rewards and unused SOL, less previous payments |
 
 If Alice mines and transfers her entire collected balance to Bob, Bob can redeem without a receipt. Alice keeps her receipt. Bob’s redemption reduces the pooled position. Neither party can choose whose ORE to claim or withdraw only its unrefined portion. The program asks ORE to claim the same proportion of the pooled miner’s unrefined and refined balances.
 
 ```mermaid
 flowchart TD
-    Participant[Participant] -->|Commit SOL| Budget[Epoch SOL account]
+    Participant[Participant] -->|Commit SOL| Budget[Mining day SOL account]
     Budget -->|25 equal deployments| Miner[One native ORE miner]
     Miner -->|Verified SOL return| Budget
     Budget -->|Unused SOL| Participant
@@ -52,14 +54,14 @@ A program-derived address (PDA) identifies an account or a signing authority wit
 | --- | --- | --- |
 | `protocol` | liquORE | Singleton state, the unresolved round, recognition baselines and reward queue |
 | `epoch, id` | liquORE | Aggregate commitment, spending, returns, issued principal, reward indices and receipt count |
-| `receipt, id, owner` | liquORE | One immutable contribution per wallet and epoch plus cumulative amounts paid |
-| `epoch_sol, id` | System Program | Physically isolated lamports for one epoch, including its rent reserve |
+| `receipt, id, owner` | liquORE | One immutable contribution per wallet per mining day plus cumulative amounts paid |
+| `epoch_sol, id` | System Program | Physically isolated lamports for one mining day, including its rent reserve |
 | `miner_authority` | System Program, zero data | Signs narrowly defined native calls and holds the external operating reserve |
 | ORE miner derived from `miner_authority` | ORE | One pooled mining position with the native authority set to the PDA |
 | `mint` | Original SPL Token Program | 11-decimal liquORE mint, no freeze authority |
 | `mint_authority` | liquORE signer | Issues verified principal and funded reward shares |
-| `principal` and `principal_authority` | SPL account and liquORE signer | Settled, uncollected principal for all epochs |
-| `rebates` and `rebate_authority` | SPL account and liquORE signer | Funded, uncollected reward shares for all epochs |
+| `principal` and `principal_authority` | SPL account and liquORE signer | Settled, uncollected principal for all mining days |
+| `rebates` and `rebate_authority` | SPL account and liquORE signer | Funded, uncollected reward shares for all mining days |
 | `permanent` | SPL account | Backed reserve shares included in supply |
 | `liquore-reserve-v1, mint` under the **SPL Token Program** | Authority of the new permanent token account | Outside the wrapper’s signing namespace |
 | `miner_authority`’s associated account for the ORE mint | SPL account | Temporarily receives the measured native claim |
@@ -89,22 +91,24 @@ The operating account needs enough lamports for its own zero-data rent minimum, 
 
 ### Bootstrap and permanent supply
 
-Until the protocol records **one whole liquORE** in the permanent reserve, only the bootstrap payer can commit SOL. Their verified mining output funds the reserve first, potentially over several settlements. Any excess belongs to the epoch’s principal distribution. This gives the payer initial access, with no separate issuance price, free allocation or right to withdraw other users’ assets.
+Until the protocol records **one whole liquORE** in the permanent reserve, only the bootstrap payer can commit SOL. Their verified mining output funds the reserve first, potentially over several settlements. Any excess goes into that mining day’s principal distribution. This gives the payer initial access, with no separate issuance price, free allocation or right to withdraw other users’ assets.
 
 For fresh installations the permanent account’s token owner is derived under the original SPL Token Program. The wrapper cannot sign for it. There is no delegate or separate close authority. Settlement also recognizes the earlier `permanent_authority` PDA on existing accounts. Those accounts retain their original trust assumptions. This reserve establishes a supply floor. It provides no trading liquidity or price guarantee.
 
-## Mining epochs
+## Mining days
 
-The [epoch rules](../programs/uore_epoch/src/math.rs) derive each epoch from native round IDs. Let `g` be the board ID at initialization and `r` the current native round.
+The [program](../programs/uore_epoch/src/math.rs) derives the mining day from native round IDs. Let `g` be the board ID at initialization and `r` the current native round.
 
 ```text
-epoch(r) = floor((r - g) / 1,000)
-epoch i covers [g + 1,000i, g + 1,000(i + 1))
+epoch(r) = floor((r - g) / 1,100)
+epoch i covers [g + 1,100i, g + 1,100(i + 1))
 ```
 
-Epoch zero is the initial booking window. The current builds accept target IDs 1 through 100 inclusive, only 1 to 30 epochs ahead. The [client helper](../programs/uore_epoch/src/client.rs) suggests seven where possible. It can offer a shorter schedule near the last ID. It must never shorten or move an already requested booking silently.
+Mining day zero is the initial booking window. The current builds accept target IDs 1 through 100 inclusive, only 1 to 30 mining days ahead. The [client helper](../programs/uore_epoch/src/client.rs) suggests seven where possible. It can offer a shorter schedule near the last ID. It must never shorten or move an already requested booking silently.
 
-Creating an epoch record and committing funds are separate instructions. A sponsor can pay the account costs. A participant signs one commitment of at least **0.01 SOL per epoch**. It cannot be increased, cancelled or transferred. When the board reaches the epoch, enrollment is closed. No participant list is needed to freeze the total commitment `T`. A receipt with commitment `A` owns the fraction `A / T` of that epoch’s distributable amounts.
+The round count is fixed at build time. Changing it remaps existing commitments to different round IDs. Use a fresh local bank for this build. Account layouts, the 180-day earning period and the 14-day recovery timeout are unchanged. Both time limits use elapsed seconds.
+
+Creating a mining day record and committing funds are separate instructions. A sponsor can pay the account costs. A participant signs one commitment of at least **0.01 SOL per mining day**. It cannot be increased, cancelled or transferred. Enrollment closes when that mining day starts. No participant list is needed to freeze the total commitment `T`. A receipt with commitment `A` owns the fraction `A / T` of that mining day’s distributable amounts.
 
 ### Spending plan
 
@@ -112,14 +116,14 @@ For a spendable balance `B` in lamports and `N` remaining eligible round IDs inc
 
 ```text
 plan(B, N) = 25 × floor(B × 100,000 / (100,000 + 10,504 × (N - 1)) / 25)
-target     = plan(T, 1,000)
+target     = plan(T, 1,100)
 gross      = min(target, plan(remaining, N))
 per tile   = gross / 25
 ```
 
-For a 1 SOL epoch, the opening target is 9,439,750 lamports, or 377,590 per tile. The target updates at each accepted commitment before mining starts. A missed round cannot raise the target or extend the epoch. An insufficient balance or a per-tile amount below ORE’s minimum prevents deployment.
+For a 1 SOL mining day, the opening target is 8,588,175 lamports, or 343,527 per tile. The target updates at each accepted commitment before mining starts. A missed round cannot raise the target or extend the mining day. An insufficient balance or a per-tile amount below ORE’s minimum prevents deployment.
 
-Returned SOL may finance another round in the same epoch. Cumulative gross deployment can therefore exceed the initial commitment. The useful reconciliation is
+Returned SOL may finance another round in the same mining day. Cumulative gross deployment can therefore exceed the initial commitment. The useful reconciliation is
 
 ```text
 net SOL spent     = deployed - returned
@@ -133,7 +137,7 @@ The budget account must cover unpaid SOL. Normal commitments and deployments als
 
 All three steps are permissionless. A keeper pays to submit the transaction. The program derives the financial outcome. Only one deployed round can await settlement across the entire pool.
 
-1. **Deploy.** Check the canonical open board, matching round PDA, epoch ID, capacity, native versions, recovery state and operating reserve. Synchronize eligible income. Stage only the permitted gross amount and invoke ORE for all 25 tiles. Read the miner back and compare its round, tile array, prior checkpoint, actual deployment delta and prior balances. Store the gross amount, epoch, provisional deadline and return baselines.
+1. **Deploy.** Check the canonical open board, matching round PDA, mining day ID, capacity, native versions, recovery state and operating reserve. Synchronize eligible income. Stage only the permitted gross amount and invoke ORE for all 25 tiles. Read the miner back and compare its round, tile array, prior checkpoint, actual deployment delta and prior balances. Store the gross amount, mining day ID, provisional deadline and return baselines.
 2. **Checkpoint.** Wait until the board advances. If another caller already checkpointed the miner, verify the state directly. Otherwise call the [native checkpoint](https://github.com/regolith-labs/ore/blob/eb203d5bfe950058039bc1e5e7850b05074acd8a/program/src/checkpoint.rs) and read the miner again. Both round IDs must match the outstanding deployment. A successful call alone is insufficient. An expired round may advance its checkpoint ID with zero credit.
 3. **Settle.** Require the matching checkpoint. Verify the increase in lifetime SOL returned, the actual lamports received by the authority and the maximum gross exposure. Price only the new unrefined award. Allocate the permanent share if needed, mint the balance to principal escrow, record the reward weight and transfer verified SOL back to the originating budget. Reconcile custody and clear the outstanding round in the same transaction.
 
@@ -190,13 +194,13 @@ The initial positive net award establishes one raw share per net ORE base unit. 
 
 For example, assume the pool has 1,000 unrefined ORE, 225 refined ORE and 1,000 shares. Other miners have unrefined balances. Net backing is 1,125 ORE. One new ORE adds 0.9 net ORE and issues 0.8 shares. Before and after, each share represents 1.125 net ORE. The holder’s balance does not rebase.
 
-**Follow one receipt.** Assume the permanent reserve is already funded. Alice committed 0.25 SOL of the epoch’s 1 SOL. In the example above she can collect 0.2 of the 0.8 new shares as soon as settlement completes. If she transfers them to Bob, the pool still has 1,000.8 shares outstanding. Assuming no other changes, one native basis point burns 0.10008 shares. Two would require 0.20016. With just Alice’s transfer, Bob can redeem one basis point and keep the remaining 0.09992 shares.
+**Follow one receipt.** Assume the permanent reserve is already funded. Alice committed 0.25 SOL of the 1 SOL pooled for a mining day. In the example above she can collect 0.2 of the 0.8 new shares as soon as settlement completes. If she transfers them to Bob, the pool still has 1,000.8 shares outstanding. Assuming no other changes, one native basis point burns 0.10008 shares. Two would require 0.20016. With just Alice’s transfer, Bob can redeem one basis point and keep the remaining 0.09992 shares.
 
-Alice keeps her quarter of the epoch’s remaining entitlements. If 0.1 SOL is unused at finalization, her refund is 0.025 SOL. Future funded mining rewards follow the same quarter share, regardless of Bob’s decision.
+Alice keeps her quarter of the remaining entitlements for that mining day. If 0.1 SOL is unused at finalization, her refund is 0.025 SOL. Future funded mining rewards follow the same quarter share, regardless of Bob’s decision.
 
 **Independent burns.** An ordinary SPL burn reduces the supply without removing backing. The next valuation uses live supply even if a burn occurred during deployment. No share count is inferred from past issuance. A direct burn has no ORE payout.
 
-**Rounding.** Flooring an award leaves less than one raw share of value with existing holders. After the reserve is fully funded, `S ≥ 10¹¹` raw shares and checked backing is at most 3,000,000 ORE. The loss from that floor is below 0.00003 ORE per award. This bound concerns aggregate principal issuance. A tiny award may still lose its entire value. If positive output produces zero principal, the epoch records the gross output in `dust_awards` and earns no weight for it. The program can still settle. Receipt rounding is separate.
+**Rounding.** Flooring an award leaves less than one raw share of value with existing holders. After the reserve is fully funded, `S ≥ 10¹¹` raw shares and checked backing is at most 3,000,000 ORE. The loss from that floor is below 0.00003 ORE per award. This bound concerns aggregate principal issuance. A tiny award may still lose its entire value. If positive output produces zero principal, the mining day record tracks the gross output in `dust_awards` and earns no weight for it. The program can still settle. Receipt rounding is separate.
 
 ## Mining rewards
 
@@ -213,7 +217,7 @@ epoch weight = sum of qualifying round weights
 
 The 1 ORE award in the previous example adds about 0.13988809 ORE-equivalent of weight. This number cannot be transferred, redeemed or collected. It is a temporary input to the allocation of future income. The first contribution receives no weight because it improves no existing holder’s position.
 
-When a deployed epoch finishes, `finalize_epoch` synchronizes prior income before recording the current index and adding its weight. Activation uses the transaction’s timestamp. A delayed finalization cannot claim earlier income. Eligibility lasts **15,552,000 seconds (180 days)** from activation. A zero-weight epoch finishes without entering the queue.
+At the end of a mining day with deployments, `finalize_epoch` synchronizes prior income before recording the current index and adding its weight. Activation uses the transaction’s timestamp. A delayed finalization cannot claim earlier income. Eligibility lasts **15,552,000 seconds (180 days)** from activation. A mining day with zero weight skips the queue.
 
 ### Funding
 
@@ -243,11 +247,11 @@ epoch total = floor(epoch weight × (applicable index - start index) / K)
 
 A voluntary poll that would mint no shares ordinarily preserves the active income interval. Mandatory accounting boundaries can close a fractional interval. Changes to active weight clear the division remainder to avoid attributing older income to new entrants. Aggregate funding, integer index allocation and per-receipt collection can leave small unallocated balances.
 
-Epochs enter a first-in, first-out queue. The protocol stores the head, its deadline and the tail. Each active epoch points to its successor and that successor’s expiry. Positive weights are appended in mining order. The same earning duration for all entries keeps the queue ordered.
+Mining days enter a first-in, first-out queue. The protocol stores the head, its deadline and the tail. Each active record points to its successor and that successor’s expiry. Positive weights are appended in mining order. The same earning duration for all entries keeps the queue ordered.
 
 At or after the deadline, `finalize_rebate` freezes the current funded index and removes one head. It needs no native ORE call. Process all overdue heads before further funding. An expired, unfinalized receipt must wait for this step to collect rewards. Principal can still be collected separately.
 
-**Missed synchronization.** A current treasury value cannot establish exactly when income arrived within a missed interval. The expired epoch keeps its last funded index. It can miss a portion of income earned before its deadline. On the first subsequent observation, the income cap for surviving weights becomes
+**Missed synchronization.** A current treasury value cannot establish exactly when income arrived within a missed interval. The expired record keeps its last funded index. It can miss a portion of income earned before its deadline. On the first subsequent observation, the income cap for surviving weights becomes
 
 ```text
 floor(G × surviving weight / (5 × weight before the first expiry))
@@ -263,17 +267,17 @@ For every receipt, each entitlement is calculated independently from **cumulativ
 collectible = floor(epoch total × receipt commitment / epoch commitment) - previously paid
 ```
 
-| Epoch total | Available when | Payment |
+| Mining day total | Available when | Payment |
 | --- | --- | --- |
 | Principal minted for distribution, after reserve funding | After any settled round | Transfer existing shares from `principal` |
 | Reward shares allocated through the active or frozen index | Once funded, including after eligibility ends | Transfer existing shares from `rebates` |
-| Remaining SOL, including any late verified returns | Epoch complete or in recovery | Transfer lamports from the matching `epoch_sol` |
+| Remaining SOL, including any late verified returns | Mining day finalized or in recovery | Transfer lamports from the matching `epoch_sol` |
 
-A 10% receipt can collect 10 shares when 100 reward shares have accrued, then 6 more when the same epoch reaches 160. Collecting once at the end yields the same 16. A sale or redemption makes no change to those counters or the earning deadline. A receipt with active earning rights must stay open.
+A 10% receipt can collect 10 shares when 100 reward shares have accrued, then 6 more when the same mining day’s total reaches 160. Collecting once at the end yields the same 16. A sale or redemption makes no change to those counters or the earning deadline. A receipt with active earning rights must stay open.
 
-The receipt owner signs for token collection to an account they control. The `Collection` event records owner, epoch ID and the amounts actually transferred on a nonzero payout. Collection never mints or synchronizes. Anyone can pay to send an available SOL refund to the original beneficiary. Refunds can be claimed again only if new returns increase the entitlement.
+The receipt owner signs for token collection to an account they control. The `Collection` event records owner, mining day ID and the amounts actually transferred on a nonzero payout. Collection never mints or synchronizes. Anyone can pay to send an available SOL refund to the original beneficiary. Refunds can be claimed again only if new returns increase the entitlement.
 
-Each individual floor leaves less than one base unit per receipt per asset pool. Splitting a commitment cannot increase the sum of those floors. The final claimant has no special right to the residual. Principal and reward dust stays in the distribution accounts. A receipt can close only after the epoch and reward period are final and every entitlement has been paid. Rent returns to its owner. A shared epoch can close only after all receipts close and its recorded SOL is fully refunded. Even one lamport of unallocated SOL can prevent shared rent recovery. Excess SOL in a budget is never allocated as participant income.
+Each individual floor leaves less than one base unit per receipt per asset pool. Splitting a commitment cannot increase the sum of those floors. The final claimant has no special right to the residual. Principal and reward dust stays in the distribution accounts. A receipt can close only after the mining day and reward period are final and every entitlement has been paid. Rent returns to its owner. A shared mining day account can close only after all receipts close and its recorded SOL is fully refunded. Even one lamport of unallocated SOL can prevent shared rent recovery. Excess SOL in a budget is never allocated as participant income.
 
 ## Redemption
 
@@ -303,8 +307,8 @@ Three independent limits affect operation. Each one protects a different asset o
 | Condition | What stops | What can continue |
 | --- | --- | --- |
 | At or above the ownership limit | New commitments and deployments | Native checkpoint, settlement, synchronization, finalization, payment, redemption and SPL transfers |
-| After the last eligible epoch | Further mining and new commitments | Outstanding work, reward eligibility and exits |
-| Recovery opened for an epoch | Reuse of affected commitments for mining | Recovery of available SOL, reconciliation of pending work, collection and supported exits |
+| After the last eligible mining day | Further mining and new commitments | Outstanding work, reward eligibility and exits |
+| Recovery opened for a mining day | Reuse of affected commitments for mining | Recovery of available SOL, reconciliation of pending work, collection and supported exits |
 
 ### Prospective ownership limit
 
@@ -316,24 +320,24 @@ allow mining when vault unrefined × 10,000 < global unrefined × limit_bps
 
 The default build uses 250 bps (2.5%). The `capacity-five` feature uses 500 bps (5%). These are alternative review settings. Neither is adjustable through an instruction. The global denominator includes the vault. An empty initial miner can count as zero only before mining begins and with consistent recorded state. Zero global supply closes intake. A vault balance above the global total or a credited but unsettled award causes validation to fail.
 
-At equality, new exposure stops. A subsequent valid check below the threshold allows it again. There is no persistent pause flag or reopening buffer. An award already in flight or an outside miner’s claim can put the pool above the threshold. The program never forces a holder to redeem. Missed rounds expire on schedule. At the epoch boundary, anyone can finalize a completely skipped epoch for a full refund, even while capacity remains closed, provided the required board and version checks pass.
+At equality, new exposure stops. A subsequent valid check below the threshold allows it again. There is no persistent pause flag or reopening buffer. An award already in flight or an outside miner’s claim can put the pool above the threshold. The program never forces a holder to redeem. Missed rounds expire on schedule. At the next boundary, anyone can finalize a completely skipped mining day for a full refund, even while capacity remains closed, provided the required board and version checks pass.
 
 ### Emergency SOL recovery
 
-A prolonged capacity closure can span many healthy epochs. The [recovery logic](../programs/uore_epoch/src/math.rs) looks for a **specific overdue obligation**. The current timeout is 14 days.
+A prolonged capacity closure can span many mining days. The [recovery logic](../programs/uore_epoch/src/math.rs) looks for a **specific overdue obligation**. The current timeout is 14 days.
 
 | Obligation | Clock used |
 | --- | --- |
-| Funded epoch that has never deployed, with no earlier blocking miner | First commitment timestamp plus 144 seconds per native ID left to its start. This estimates the due time solely for recovery. `mark_epoch_due` can move it earlier once the board reaches the epoch. |
-| Epoch that started mining or a later commitment blocked behind it | Last successful deployment or timely financial settlement of that active miner |
-| Older missed epoch before later proven service | Its own due time. Recovery can release that epoch without invalidating newer mining. |
+| Funded mining day with no deployments and no earlier blocking miner | First commitment timestamp plus 144 seconds per native ID left to its start. This estimates the due time solely for recovery. `mark_epoch_due` can move it earlier once the board reaches that mining day. |
+| Mining day with deployments or a later commitment blocked behind it | Last successful deployment or timely financial settlement of that active miner |
+| Missed mining day followed by a later successful deployment | Its own due time. Recovery can release that budget without invalidating newer mining. |
 
 A poll, synchronization, new deposit or unrelated skipped finalization cannot postpone an existing deadline. A native checkpoint alone is insufficient financial progress. The 14 days do not protect a native award against its own earlier expiry.
 
-1. A caller opens recovery using `recover_unspent_capital` with only the protocol and target epoch. Anyone may call it. No native call or privileged signature is necessary.
-2. Except for an isolated historical skip, the program records the highest committed epoch ID as `recovery_through`. Existing commitments through that boundary cannot resume. Mark each affected epoch separately. Recovery can affect more than the caller’s bookings.
-3. An unused epoch finishes immediately. An active epoch releases its demonstrably unspent amount. Any gross SOL already deployed remains separate. Refunds use the original receipt fractions.
-4. If native settlement becomes possible later, the result belongs to the original epoch. Additional verified SOL increases the cumulative refund. The usual principal and reward accounting applies. A late settlement cannot restart a timed-out commitment. An irrecoverable native loss cannot be refunded from another budget.
+1. A caller opens recovery using `recover_unspent_capital` with only the protocol and target mining day accounts. Anyone may call it. No native call or privileged signature is necessary.
+2. Except for an isolated historical skip, the program records the highest committed mining day ID as `recovery_through`. Existing commitments through that boundary cannot resume. Mark each affected mining day separately. Recovery can affect more than the caller’s bookings.
+3. A mining day without deployments finishes immediately. An active mining day releases its demonstrably unspent amount. Any gross SOL already deployed remains separate. Refunds use the original receipt fractions.
+4. If native settlement becomes possible later, the result belongs to the original mining day. Additional verified SOL increases the cumulative refund. The usual principal and reward accounting applies. A late settlement cannot restart a timed-out commitment. An irrecoverable native loss cannot be refunded from another budget.
 
 A wallet should preview recovery, obtain explicit confirmation, reread state, then request refunds. If a change to rent minimums would leave a nonzero budget below its required balance, the wallet reports the separate reserve shortfall. It does not take rent from another receipt.
 
@@ -343,12 +347,12 @@ Anyone can submit maintenance instructions. A **keeper** is a client that watche
 
 ### Planning and submission
 
-The [planner](../ops/src/keeper.rs) discovers the relevant addresses, then decides from a consistent confirmed account read. The [account reader](../ops/src/bank.rs) associates each response with its slot and validates ownership and layout before decoding. It verifies that the board and work identifiers have not changed. Discovery can scan at most the 100 configured epoch addresses. There is no scan of individual participants.
+The [planner](../ops/src/keeper.rs) discovers the relevant addresses, then decides from a consistent confirmed account read. The [account reader](../ops/src/bank.rs) associates each response with its slot and validates ownership and layout before decoding. It verifies that the board and work identifiers have not changed. Discovery can scan at most the 100 configured mining day addresses. There is no scan of individual participants.
 
 - Protect an uncredited, completed native round first. Use the live `closes_at` where available. A reset can change the provisional deadline. If the round is missing before its recorded deadline, retry the read.
 - Combine checkpoint and settlement when safe. Submit checkpoint alone when urgent, when expirations must be processed first, or when the pair cannot fit its simulation or fee budget. The planner uses ORE’s `TWELVE_HOURS_SLOTS` as the urgency threshold. The authoritative deadline is a slot, so the remaining wall time can vary.
-- Remove expired reward heads in groups of up to ten, falling back to one. Settle already credited rounds. Finish a completed mining epoch and process fully missed funded epochs.
-- Mark early evidence of a due epoch. Deploy only with opt-in, an open board, adequate funds, capacity and compatible state. Deployment always has a separate transaction. During inactivity, synchronize when funded shares or an outstanding cutoff justify a write.
+- Remove expired reward heads in groups of up to ten, falling back to one. Settle already credited rounds. Finalize a completed mining day and process funded days with no deployments.
+- Record when the board reaches a booked mining day. Deploy only with opt-in, an open board, adequate funds, capacity and compatible state. Deployment always has a separate transaction. During inactivity, synchronize when funded shares or an outstanding cutoff justify a write.
 
 The [executor](../ops/src/runner.rs) allows at most one send per step. It checks the exact simulated message, signature, per-attempt fee limit, payer balance and daily allowance. Part of the fee allowance is protected for completion work. Before broadcast, it writes the attempted transaction’s identity, signature, preflight slot and last valid block height to a durable journal. The journal is tied to the ledger genesis, program and payer. Only one process may hold the local journal lease.
 
@@ -360,13 +364,15 @@ Two callers can both incur fees. Account constraints, recorded round IDs and cum
 
 ## Wallet transactions
 
-The [read-only client](../programs/uore_epoch/src/client.rs) summarizes open receipts, separates recoverable epochs from immediately payable SOL and reports the next and final active reward expiries. Historical collection totals for closed receipts require event history.
+The [TypeScript SDK](../sdk/README.md) reads a confirmed pool snapshot and builds individual unsigned instructions. Its redemption quote includes the projected mandatory reward mint. The application supplies wallet state and handles transaction assembly, simulation, approval and confirmation.
+
+The [read-only client](../programs/uore_epoch/src/client.rs) summarizes open receipts, separates recoverable mining days from immediately payable SOL and reports the next and final active reward expiries. Historical collection totals for closed receipts require event history.
 
 The [wallet planner](../ops/src/wallet.rs) takes an explicit owner, payer, action and requested IDs. It reads confirmed receipts, quotes the pending commitment and account funding, and returns at most one **unsigned** transaction. The owner approves the message independently.
 
 | Request | Behavior |
 | --- | --- |
-| Open, book or enroll | Up to four epochs per transaction. A sponsor can open shared records. Booking requires existing epochs. Enrollment can create missing ones and commit in the same transaction. |
+| Open, book or enroll | Up to four mining days per transaction. A sponsor can open shared records. Booking requires existing records. Enrollment can create missing ones and commit in the same transaction. |
 | Collect principal, rewards or both | Up to seven receipts. If expiration is pending, the planner can still select principal and list the reward work separately. |
 | Refund or close | Up to seven per group. Unfinished entitlements and shared account residuals can defer closure. |
 | Quote redemption | One holder, exact burn ceiling and output floor from the simulated mandatory sync, plus an explicit expiry slot |
@@ -374,7 +380,7 @@ The [wallet planner](../ops/src/wallet.rs) takes an explicit owner, payer, actio
 
 These group sizes are upper bounds. The [transaction checks](../ops/src/envelope.rs) enforce a 1,232-byte serialized limit, account and compute bounds, a second simulation at the selected compute limit and a fee quote. A memo or different fee payer can reduce batch size. Added wallet instructions require a new check.
 
-For a seven-epoch request, the first message might cover IDs 1–4. After confirmation, resubmit the original request with a fresh read. Matching receipts are skipped. The second message can cover 5–7. Conflicting amounts, duplicate IDs or an unfilled booking that has since become ineligible fail. Transactions in a series are independently atomic. Earlier confirmed bookings survive an interruption.
+For a booking of seven mining days, the first message might cover IDs 1–4. After confirmation, resubmit the original request with a fresh read. Matching receipts are skipped. The second message can cover 5–7. Conflicting amounts, duplicate IDs or an unfilled booking that has since become ineligible fail. Transactions in a series are independently atomic. Earlier confirmed bookings survive an interruption.
 
 ## Upgrades and trust
 
@@ -399,7 +405,7 @@ A source revision by itself cannot identify what is running. A matching snapshot
 | Change | Expected effect with this wrapper |
 | --- | --- |
 | Mining configuration or Entropy deployment only | Initialization, new commitments and deployment stop. Existing accounting and exits remain available when the required ORE paths still work. |
-| ORE deployment slot, even with identical code | All paths requiring the pinned ORE deployment stop, including checkpoint, settlement, sync, ordinary epoch finalization and redemption. SPL transfers, funded collection, local reward expiration, eligible refunds and emergency SOL recovery can continue. |
+| ORE deployment slot, even with identical code | All paths requiring the pinned ORE deployment stop, including checkpoint, settlement, sync, ordinary mining day finalization and redemption. SPL transfers, funded collection, local reward expiration, eligible refunds and emergency SOL recovery can continue. |
 | New or incompatible wrapper | Reassess each path against the actual deployed program and accounts. Prior behavior is not assured. |
 
 A governance delay can outlast the live round’s checkpoint deadline. When a change occurs, identify any open round immediately. A caller may be able to checkpoint directly through ORE if the new native behavior has been independently verified. Confirm actual credited balances. Review pending obligations, replay the replacement on an isolated ledger and prioritize existing claims and refunds before resuming new exposure.
@@ -413,13 +419,13 @@ The [Anchor module](../programs/uore_epoch/src/lib.rs) exposes 16 instructions. 
 | Instruction and arguments | Caller | State change |
 | --- | --- | --- |
 | `initialize()` | Setup payer | Verify first use, record genesis, create mint and distribution accounts |
-| `initialize_epoch(id)` | Record payer | Create a future epoch and fund the SOL account’s rent floor |
+| `initialize_epoch(id)` | Record payer | Create a future mining day record and fund the SOL account’s rent floor |
 | `commit_sol(amount)` | Participant | Create a unique receipt, transfer lamports, update target |
 | `deploy_round()` | Anyone | Spend the bounded gross amount, record unresolved exposure |
 | `checkpoint_round()` | Any signing caller | Invoke or verify the native checkpoint |
 | `settle_round()` | Anyone | Reconcile verified native results and issue shares once |
 | `sync_rewards()` | Anyone | Recognize eligible income and fund the index |
-| `finalize_epoch()` | Anyone | Complete a skipped epoch or activate earned weight after settlement. Supply the queue tail when appending. |
+| `finalize_epoch()` | Anyone | Complete a skipped mining day or activate earned weight after settlement. Supply the queue tail when appending. |
 | `finalize_rebate()` | Anyone | Freeze the expired queue head and remove its weight |
 | `collect(principal, rewards)` | Receipt owner | Select one or both token distributions and advance paid counters |
 | `redeem(bps, max_burn, min_output, expiry_slot)` | Token holder | Execute a bounded native claim, burn shares and deliver ORE |

@@ -6,7 +6,7 @@ use ore_api::{consts::*, state::*};
 use solana_sdk::signature::{Keypair, Signer};
 use spl_associated_token_account_client::address::get_associated_token_address as ata;
 use support::*;
-use uore_epoch::{client::*, Protocol};
+use uore_epoch::{client::*, MiningEpoch, Protocol, LENGTH, MIN_COMMITMENT};
 
 #[test]
 #[ignore = "needs the native snapshot and local SBF build"]
@@ -20,6 +20,54 @@ fn native_round() {
         deploy(1, first),
         checkpoint(first, owner.pubkey()),
         settle(1),
+    );
+}
+
+#[test]
+#[ignore = "needs the native snapshot and local SBF build"]
+fn minimum_commitment_covers_a_full_mining_day() {
+    let (mut vm, owner, keeper, first) = demo();
+    let p: Protocol = local(&vm, vault().protocol);
+    let booking = commit_batches(&p, p.genesis, owner.pubkey(), 1, 1, MIN_COMMITMENT).unwrap();
+    tx(&mut vm, &[&owner], &booking[0], true);
+    let target = local::<MiningEpoch>(&vm, epoch(1)).target;
+    assert_eq!(target, 85_875);
+    open(&mut vm, first);
+    for i in 0..LENGTH {
+        let round = first + i;
+        // Neither the former boundary nor the last eligible round permits early refunds.
+        if i == 1_000 || i == LENGTH - 1 {
+            tx(&mut vm, &[&keeper], &[finish(1, None)], false);
+            tx(
+                &mut vm,
+                &[&keeper],
+                &[refund_instruction(1, owner.pubkey())],
+                false,
+            );
+        }
+        send(&mut vm, &keeper, deploy(1, round));
+        let gross = local::<Protocol>(&vm, vault().protocol).gross;
+        assert!(gross > 0 && gross <= target && gross.is_multiple_of(25));
+        reset(&mut vm, round, ONE_ORE / 100);
+        tx(
+            &mut vm,
+            &[&keeper],
+            &[checkpoint(round, keeper.pubkey()), settle(1)],
+            true,
+        );
+    }
+    send(&mut vm, &keeper, finish(1, None));
+    let day: MiningEpoch = local(&vm, epoch(1));
+    assert!(day.complete && day.deployed > u128::from(MIN_COMMITMENT));
+    assert_eq!(
+        day.deployed - day.returned,
+        u128::from(MIN_COMMITMENT - day.remaining)
+    );
+    let before = vm.get_balance(&owner.pubkey()).unwrap();
+    send(&mut vm, &keeper, refund_instruction(1, owner.pubkey()));
+    assert_eq!(
+        vm.get_balance(&owner.pubkey()).unwrap(),
+        before + day.remaining
     );
 }
 
@@ -79,7 +127,7 @@ fn resume_booking_collect_and_refund() {
     .next(&mut rpc, 0)
     .is_err());
     let mut late = Endpoint::new(rpc.vm.clone());
-    open(&mut late.vm, first + 4_000);
+    open(&mut late.vm, first + 4 * LENGTH);
     assert!(request.next(&mut late, 0).is_err());
     let batch = request.next(&mut rpc, 1).unwrap();
     assert_eq!(batch.already_booked, [1, 2, 3, 4]);
@@ -87,7 +135,7 @@ fn resume_booking_collect_and_refund() {
     sign(&mut rpc, &batch.envelope.unwrap(), &[&owner, &payer]);
     assert!(request.next(&mut rpc, 1).unwrap().envelope.is_none());
     for &id in &ids {
-        let round = first + 1000 * (id - 1);
+        let round = first + LENGTH * (id - 1);
         open(&mut rpc.vm, round);
         send(&mut rpc.vm, &payer, deploy(id, round));
         reset(&mut rpc.vm, round, 4 * ONE_ORE);
@@ -97,7 +145,7 @@ fn resume_booking_collect_and_refund() {
             &[checkpoint(round, payer.pubkey()), settle(id)],
             true,
         );
-        open(&mut rpc.vm, round + 1000);
+        open(&mut rpc.vm, round + LENGTH);
         let tail = local::<Protocol>(&rpc.vm, vault().protocol).tail;
         send(&mut rpc.vm, &payer, finish(id, (tail > 0).then_some(tail)));
         gain(&mut rpc.vm);

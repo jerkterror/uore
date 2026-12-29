@@ -5,7 +5,7 @@
 > [!WARNING]
 > **Local prototype for community review.** There is no public deployment or official mint. The program has not had an independent security audit. Do not send funds to addresses in this repository.
 
-[Technical guide](docs/technical.md) · [Build and test](docs/development.md) · [Anchor program](programs/uore_epoch/src/lib.rs) · [Wallet and keeper](ops/src)
+[Technical guide](docs/technical.md) · [Build and test](docs/development.md) · [Anchor program](programs/uore_epoch/src/lib.rs) · [TypeScript SDK](sdk) · [Wallet and keeper](ops/src)
 
 ## Whose ORE gets claimed?
 
@@ -15,9 +15,9 @@ The token does not rebase. If net backing per share rises from 1 to 1.1 ORE, a w
 
 ## How it works
 
-1. **Mine.** Commit at least 0.01 SOL per future epoch of 1,000 ORE rounds. The pool deploys equally across 25 tiles and reuses returned SOL within the epoch. Mining spends SOL. Commitments cannot be cancelled.
-2. **Collect.** Collect and transfer your proportional shares after each settled round. Claim unused SOL after the epoch ends.
-3. **Earn rewards.** Qualifying miners can earn [additional shares](docs/technical.md#mining-rewards) for 180 days after epoch finalization. Up to 20% of new refining income funds rewards. Funded shares are immediately collectible and never expire.
+1. **Mine.** Commit at least 0.01 SOL per future [mining day](docs/technical.md#mining-days). Each spans 1,100 ORE rounds, usually about 24 hours. The pool deploys equally across 25 tiles and reuses returned SOL within that mining day. Mining spends SOL. Commitments cannot be cancelled.
+2. **Collect.** Collect and transfer your proportional shares after each settled round. Claim unused SOL once the mining day is finalized.
+3. **Earn rewards.** Qualifying miners can earn [additional shares](docs/technical.md#mining-rewards) for 180 days after their mining day is finalized. Up to 20% of new refining income funds rewards. Funded shares are immediately collectible and never expire.
 4. **Redeem.** Any holder can burn shares for ORE. The smallest native claim is 0.01% of the entire miner position. Smaller balances remain transferable.
 
 ## Questions for the ORE community
@@ -27,6 +27,13 @@ The token does not rebase. If net backing per share rises from 1 to 1.1 ORE, a w
 - What safeguards should apply to a [proposed 5-of-7 upgrade authority](docs/technical.md#upgrades-and-trust) that can replace the program?
 
 ## Try it locally
+
+With Node.js 20.18+ and npm, try the [TypeScript SDK preview](sdk/README.md). It includes an offline quote, a read-only Solana pool client and unsigned wallet instructions.
+
+```sh
+npm ci
+npm test
+```
 
 With stable Rust on Linux, reproduce the [example quote](docs/technical.md#redemption) of 5.625 ORE for 5 shares and run the host tests. Neither command needs a wallet or RPC connection.
 

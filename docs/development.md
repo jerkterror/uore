@@ -8,9 +8,10 @@ Use an isolated development environment. The commands below build code, read pub
 
 | Path | What to read or run |
 | --- | --- |
-| [`programs/uore_epoch`](../programs/uore_epoch) | Anchor entry points, account constraints, native calls, epoch state and reward math |
+| [`programs/uore_epoch`](../programs/uore_epoch) | Anchor entry points, account constraints, native calls, mining day state and reward math |
 | [`crates/accounting`](../crates/accounting) | Shared net backing, issuance and redemption calculations |
 | [`ops`](../ops) | RPC checks, canonical instructions, transaction planning, keeper and local CLI |
+| [`sdk`](../sdk) | TypeScript quotes, wallet summaries, Solana pool reader, unsigned instructions and Rust comparisons |
 | [`tests/native`](../tests/native) | Opt-in LiteSVM integration tests and a development-only adapter for the two Solana SDK generations |
 | [`scripts/check-native.sh`](../scripts/check-native.sh) | One read-only snapshot request, deployment verification and optional local execution |
 
@@ -26,7 +27,7 @@ cargo run --locked -p liquore-ops -- version
 cargo run --locked -p liquore-ops -- --help
 ```
 
-`version` reports the program ID, ownership limit, initialization mode, ORE deployment slot and expected executable digest. A normal development build returns `null` for the digest. Such a client can run these commands but refuses RPC work.
+`version` reports the program ID, rounds per mining day, ownership limit, initialization mode, ORE deployment slot and expected executable digest. A normal development build returns `null` for the digest. Such a client can run these commands but refuses RPC work.
 
 ## Verify a redemption quote
 
@@ -46,6 +47,21 @@ cargo run --locked -p liquore-accounting --example quote -- \
 ```
 
 The fields are slot, miner unrefined, miner refined, miner factor bits, global unrefined, global refined, treasury factor bits, supply, holder balance and claim bps. Use raw base units and signed fixed-point factor bits from one consistent state. The example assumes any required funding has already been reflected in supply. It cannot tell whether a live wallet can exit. The wallet planner also checks pending settlement, the reward queue, the reserve, token accounts and transaction simulation.
+
+## TypeScript SDK
+
+The [SDK guide](../sdk/README.md) includes a matching offline quote and validator example. Use Node.js 20.18+ and npm from the repository root. The first two commands only require Node and npm. The remaining checks also use the Rust workspace.
+
+```sh
+npm ci
+npm test
+npm run test:rust
+CAPACITY_FIVE=1 npm run test:rust
+```
+
+The parity tests use Rust to serialize account layouts and construct expected instruction bytes. They compare deployment budgets, pricing, reserve limits, bonus weight, pending native income, mandatory synchronization and account permissions. No validator or RPC endpoint is required for these checks.
+
+Start a fresh test ledger when moving from 1,000 to 1,100 rounds per mining day. Existing commitments use round boundaries from the build that accepted them.
 
 ## Program and interface
 
@@ -87,7 +103,9 @@ The flags can be combined. Without `--refresh`, supply `FORK_JSON` to select ano
 
 The [snapshot check](../programs/uore_epoch/tests/compatibility.rs) fails on unexpected deployment slots, program hashes, authorities, mint controls or configuration. If a pin differs, inspect the native change before any update. An untrusted RPC or edited JSON file cannot establish its own provenance.
 
-The [local lifecycle tests](../tests/native/tests/lifecycle.rs) load the captured executables with disposable accounts. One round runs ORE reset using controlled board, clock and Entropy inputs. Other tests set award or refining inputs directly to check wallet resumption, collection, refunds, keeper takeover, external checkpointing and redemption by a transferee. The test adapter confirms serialized transaction bytes survive conversion between SDK versions. These tests cannot establish future rewards, production uptime or independent security assurance.
+The [local lifecycle tests](../tests/native/tests/lifecycle.rs) load the captured executables with disposable accounts. One round runs ORE reset using controlled board, clock and Entropy inputs. A separate test spends from the 0.01 SOL minimum across all 1,100 rounds of a mining day, verifies that early refunds fail and reconciles the final refund. It uses controlled awards and executes the deployment, checkpoint and settlement instructions each round.
+
+Other cases cover wallet resumption, collection, keeper takeover, external checkpointing and redemption by a transferee. The test adapter confirms serialized transaction bytes survive conversion between SDK versions. These tests cannot establish future rewards, production uptime or independent security assurance.
 
 ## Local client
 
@@ -122,7 +140,7 @@ The [request planner](../ops/src/wallet.rs) takes `owner`, `payer`, `action`, `i
 target/debug/liquore-ops wallet .local/network.json .local/request.json
 ```
 
-Use `book` for existing epochs and `enroll` to allow opening missing records. Both need `lamports` per epoch and consecutive IDs. `principal`, `rewards` and `collect` require a `destination` token account. `open`, `refund`, `close-receipts` and `close-epochs` take neither field.
+Use `book` for existing mining day records and `enroll` to allow opening missing records. Both need `lamports` per mining day and consecutive IDs. `principal`, `rewards` and `collect` require a `destination` token account. `open`, `refund`, `close-receipts` and `close-epochs` take neither field.
 
 Inspect the next batch, account funding, fee, destination and deferred items. The owner may owe account rent even if another wallet pays the transaction fee. Verify the unsigned message before signing externally. After confirmation, reread using the original IDs and a `min_slot` at least as recent as the confirmation. `quote-redemption` and `preview-recovery` have separate interfaces listed by `--help`. The latter requires explicit acknowledgment because opening recovery can affect other participants.
 
@@ -142,7 +160,7 @@ The [keeper](../ops/src/runner.rs) takes an operator JSON file containing `netwo
 target/debug/liquore-ops keeper .local/operator.json
 ```
 
-This command inspects work and simulates. Only `--execute-local` enables submission. With its deployment cutoff set to zero, a keeper can still checkpoint, settle, expire rewards and finalize epochs. Retain the journal across restarts. A pending attempt must be reconciled before resubmission. See [keeper behavior](technical.md#keepers) for failover and fee limits.
+This command inspects work and simulates. Only `--execute-local` enables submission. With its deployment cutoff set to zero, a keeper can still checkpoint, settle, expire rewards and finalize mining days. Retain the journal across restarts. A pending attempt must be reconciled before resubmission. See [keeper behavior](technical.md#keepers) for failover and fee limits.
 
 ### Initialization
 
