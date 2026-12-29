@@ -29,7 +29,7 @@ use spl_associated_token_account_client::{
 };
 use std::path::Path;
 use steel::{Discriminator, Numeric};
-use uore_epoch::{client::*, program_data, MiningEpoch, Protocol, ID};
+use uore_epoch::{client::*, program_data, MiningEpoch, Protocol, ID, LENGTH};
 
 fn fork() -> LiteSVM {
     let bytes = std::fs::read(std::env::var("FORK_JSON").unwrap()).unwrap();
@@ -222,7 +222,7 @@ pub(super) fn demo() -> (LiteSVM, Keypair, Keypair, u64) {
     for k in [u.pubkey(), backup.pubkey(), vault().authority] {
         fund(&mut vm, k)
     }
-    let first = get::<Board>(&vm, BOARD_ADDRESS).round_id + 1_000;
+    let first = get::<Board>(&vm, BOARD_ADDRESS).round_id + LENGTH;
     time(&mut vm, 1_800_000_000);
     send(&mut vm, &u, initialize(u.pubkey(), None));
     user_tokens(&mut vm, &u);

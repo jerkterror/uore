@@ -36,7 +36,7 @@ pub enum Fault {
     Math,
     #[msg("Native account or measured result does not match")]
     Native,
-    #[msg("Process overdue epochs first")]
+    #[msg("Process overdue mining days first")]
     Expired,
     #[msg("Incorrect rebate queue entry")]
     Queue,
@@ -56,7 +56,7 @@ pub enum Fault {
     Recovery,
     #[msg("New mining paused at the ownership limit")]
     Capacity,
-    #[msg("Target epoch is outside the pilot")]
+    #[msg("Target mining day is outside the pilot")]
     PilotClosed,
     #[msg("Incorrect upgrade custody or initialization policy")]
     Governance,

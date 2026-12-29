@@ -41,14 +41,20 @@ fn pilot_bounds_target_ids_and_never_truncates_a_signed_request() {
         30
     );
     assert!(build(11, 1, 31).is_err());
-    assert_eq!(suggested_booking(&p, 96_011).unwrap(), Some((97, 4)));
-    assert!(build(96_011, 97, 4).is_ok());
-    assert!(build(96_011, 97, 7).is_err());
-    assert_eq!(suggested_booking(&p, 100_011).unwrap(), None);
-    assert!(build(100_011, 101, 1).is_err());
+    let near_end = p.genesis + 96 * LENGTH;
+    let last = p.genesis + LAST_PILOT_EPOCH * LENGTH;
+    assert_eq!(suggested_booking(&p, near_end).unwrap(), Some((97, 4)));
+    assert!(build(near_end, 97, 4).is_ok());
+    assert!(build(near_end, 97, 7).is_err());
+    assert_eq!(suggested_booking(&p, last - 1).unwrap(), Some((100, 1)));
+    assert_eq!(suggested_booking(&p, last).unwrap(), None);
+    assert!(build(last, 101, 1).is_err());
     p.recovery_through = 30;
     assert_eq!(suggested_booking(&p, 11).unwrap(), None);
-    assert_eq!(suggested_booking(&p, 1_011).unwrap(), Some((31, 1)));
+    assert_eq!(
+        suggested_booking(&p, p.genesis + LENGTH).unwrap(),
+        Some((31, 1))
+    );
 }
 
 fn booked(id: u64) -> MiningEpoch {
@@ -75,7 +81,7 @@ fn historical_skip_can_only_release_itself() {
         p.recover(&mut old, HALT + 100).unwrap();
         assert!(old.complete && old.rebate_finalized && old.recovering);
         assert_eq!(p.recovery_through, 0);
-        assert!(p.future(9_000, 15).is_ok());
+        assert!(p.future(9 * LENGTH, 15).is_ok());
         assert!(p.recover(&mut old, HALT + 101).is_err());
     }
 }
@@ -87,7 +93,7 @@ fn active_failure_beats_later_skipped_completion_and_future_due_date() {
         last_completed_epoch: 7,
         committed_through: 30,
         progress_at: 1_000,
-        deployed_round: 4_200,
+        deployed_round: 4 * LENGTH + 200,
         locked: RESERVE,
         ..Default::default()
     };
@@ -95,11 +101,16 @@ fn active_failure_beats_later_skipped_completion_and_future_due_date() {
     later.due_at = 10 * HALT;
     assert!(p.recover(&mut later, HALT + 999).is_err());
     assert!(p
-        .record_commitment(&mut booked(12), 9_000, HALT + 1000, Pubkey::new_unique())
+        .record_commitment(
+            &mut booked(12),
+            9 * LENGTH,
+            HALT + 1000,
+            Pubkey::new_unique()
+        )
         .is_err());
     p.recover(&mut later, HALT + 1_000).unwrap();
     assert_eq!(p.recovery_through, 30);
-    assert_eq!(p.deployed_round, 4_200);
+    assert_eq!(p.deployed_round, 4 * LENGTH + 200);
     assert!(later.complete && later.rebate_finalized);
     let mut active = booked(4);
     active.deployed = 1;
@@ -118,16 +129,17 @@ fn no_native_access_fallback_is_anchored_to_the_first_booking() {
         id: 3,
         ..Default::default()
     };
-    p.record_commitment(&mut e, 2_988, 100, Pubkey::new_unique())
+    let round = e.id * LENGTH - 12;
+    p.record_commitment(&mut e, round, 100, Pubkey::new_unique())
         .unwrap();
     e.committed = MIN_COMMITMENT;
     let due = 100 + 12 * 144;
-    p.record_commitment(&mut e, 2_988, due + 100, Pubkey::new_unique())
+    p.record_commitment(&mut e, round, due + 100, Pubkey::new_unique())
         .unwrap();
     assert_eq!(e.due_at, due);
     assert!(p.recover(&mut e, due + HALT - 1).is_err());
     p.recover(&mut e, due + HALT).unwrap();
     assert!(e.complete);
     assert_eq!(p.recovery_through, 3);
-    assert!(p.future(2_988, 3).is_err());
+    assert!(p.future(round, 3).is_err());
 }

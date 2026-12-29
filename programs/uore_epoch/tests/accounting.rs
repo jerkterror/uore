@@ -15,12 +15,23 @@ fn boundaries_and_gross_budget() {
         genesis: 123,
         ..Default::default()
     };
-    assert!(p.future(122, 1).is_err());
-    assert!(p.future(1122, 1).is_ok());
-    assert!(p.future(1123, 1).is_err());
-    assert!(p.future(1123, 31).is_ok());
-    assert!(p.future(1123, 32).is_err());
-    for n in 1..=1000 {
+    assert_eq!(LENGTH, 1_100);
+    let start = p.genesis + LENGTH;
+    assert!(p.future(p.genesis - 1, 1).is_err());
+    assert!(p.future(start - 1, 1).is_ok());
+    assert!(p.future(start, 1).is_err());
+    assert!(p.future(start, 31).is_ok());
+    assert!(p.future(start, 32).is_err());
+    for id in 1..=LAST_PILOT_EPOCH {
+        let first = p.genesis + id * LENGTH;
+        assert_eq!(p.number(first - 1).unwrap(), id - 1);
+        assert_eq!(p.number(first).unwrap(), id);
+        assert_eq!(p.number(first + LENGTH - 1).unwrap(), id);
+    }
+    assert_eq!(plan(1_000_000_000, LENGTH).unwrap(), 8_588_175);
+    assert_eq!(plan(MIN_COMMITMENT, LENGTH).unwrap(), 85_875);
+    assert!(plan(MIN_COMMITMENT, LENGTH + 1).is_err());
+    for n in 1..=LENGTH {
         for b in [1, 50, 1_000_000, 10_000_000_000, u64::MAX] {
             let d = plan(b, n).unwrap();
             let divisor = 100_000 + (n as u128 - 1) * 10_504;
@@ -297,7 +308,8 @@ fn commitment_batches_respect_live_window() {
         ..Default::default()
     };
     let owner = Pubkey::new_unique();
-    let plan = |first, count, amount| commit_batches(&p, 1888, owner, first, count, amount);
+    let plan =
+        |first, count, amount| commit_batches(&p, p.genesis + LENGTH, owner, first, count, amount);
     let seven = plan(2, 7, 1_000_000_000).unwrap();
     assert_eq!(seven.iter().map(Vec::len).collect::<Vec<_>>(), [4, 3]);
     assert_eq!(plan(2, 30, 1_000_000_000).unwrap().len(), 8);
@@ -320,7 +332,8 @@ fn commitment_floor_and_micro_award_regression() {
         let net = won - won / 10;
         (net, net / 1_200)
     };
-    assert_eq!(split(5_297), (300, 0));
+    // Smallest budget that deploys two lamports per tile over a full mining day.
+    assert_eq!(split(5_822), (300, 0));
     let (value, issued) = split(MIN_COMMITMENT);
     assert!(issued > 0 && (value - issued * 1_200) * 100 < value);
 }
@@ -544,8 +557,8 @@ fn large_roster_allocations_are_cumulative() {
     let dust = total - count * per;
     assert!(dust < count);
     let mut paid = 0;
-    for i in 1..=1000 {
-        paid += portion(total * i / 1000, 1, count).unwrap() - paid;
+    for i in 1..=LENGTH {
+        paid += portion(total * i / LENGTH, 1, count).unwrap() - paid;
     }
     assert_eq!(per, paid);
 }

@@ -1,7 +1,8 @@
 //! All financial quantities are integer base units. Index products split into whole and fractional parts.
 use super::*;
 
-pub const LENGTH: u64 = 1_000;
+/// Native ORE round IDs per mining day. Fixed for the lifetime of a pool.
+pub const LENGTH: u64 = 1_100;
 // Local candidates. No instruction can change these for an existing binary.
 pub const CAPACITY_BPS: u16 = if cfg!(feature = "capacity-five") {
     500

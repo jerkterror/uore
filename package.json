@@ -1,0 +1,37 @@
+{
+  "name": "@liquore/sdk",
+  "version": "0.1.0-preview.1",
+  "private": true,
+  "description": "Experimental TypeScript client for the liquORE protocol",
+  "type": "module",
+  "engines": {
+    "node": ">=20.18.0"
+  },
+  "files": [
+    "sdk/dist",
+    "sdk/README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./sdk/dist/index.d.ts",
+      "import": "./sdk/dist/index.js"
+    },
+    "./solana": {
+      "types": "./sdk/dist/solana.d.ts",
+      "import": "./sdk/dist/solana.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p sdk/tsconfig.json",
+    "prepare": "npm run build",
+    "test": "npm run build && node --test sdk/test/*.test.mjs",
+    "test:rust": "npm run build && node --test sdk/test/parity/*.test.mjs"
+  },
+  "dependencies": {
+    "@solana/addresses": "6.9.0",
+    "@solana/instructions": "6.9.0"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}
