@@ -396,3 +396,6 @@ fn prospective_capacity_is_strict() {
         kani::cover!(lhs + 1 == u128::from(global), "one unit below");
     }
 }
+
+mod close;
+mod flows;

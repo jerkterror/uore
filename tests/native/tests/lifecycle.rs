@@ -1,4 +1,5 @@
 //! Opt-in local transactions with disposable signers. Run scripts/check-native.sh --lifecycle.
+mod flows;
 mod support;
 use anchor_spl::token::{spl_token, ID as TOKEN};
 use liquore_ops::{calls::*, envelope::*, keeper::Work, runner::*, wallet::*};
