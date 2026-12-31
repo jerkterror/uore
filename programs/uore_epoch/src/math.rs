@@ -405,3 +405,6 @@ impl MiningEpoch {
         sub(portion(total, r.committed_sol, self.committed)?, paid)
     }
 }
+
+#[cfg(kani)]
+mod proofs;
