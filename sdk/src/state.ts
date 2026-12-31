@@ -1,6 +1,6 @@
 import { getAddressDecoder } from '@solana/addresses'
 import { poolAddresses } from './instructions.js'
-import { miningDay, netBacking, ROUNDS_PER_DAY, type Pool, type Window } from './pool.js'
+import { miningDay, netBacking, REWARD_CAP_BPS, ROUNDS_PER_DAY, type Pool, type Window } from './pool.js'
 import { ORE, u64 } from './units.js'
 
 /** Project the supply used by a redemption. Only mintedSupply is already on chain. */
@@ -42,7 +42,7 @@ function previewFunding(p: DataView, pool: Pool, factor: bigint, w: bigint) {
   check(delta >= 0n && gain >= 0n, 'Refining baseline regressed')
   if (!w || !pool.supply) return 0n
   const cutoff = read(p, 184)
-  const cap = (gain * w) / (5n * (cutoff > w ? cutoff : w))
+  const cap = (gain * w * BigInt(REWARD_CAP_BPS)) / (10_000n * (cutoff > w ? cutoff : w))
   const target = (delta * w) / FACTOR
   const q = target < cap ? target : cap
   const backing = netBacking(pool)

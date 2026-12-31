@@ -3,6 +3,8 @@ use super::*;
 
 /// Native ORE round IDs per mining day. Fixed for the lifetime of a pool.
 pub const LENGTH: u64 = 1_100;
+/// Maximum fraction of newly recognized refining income allocated to rewards.
+pub const REWARD_CAP_BPS: u16 = 1_500;
 // Local candidates. No instruction can change these for an existing binary.
 pub const CAPACITY_BPS: u16 = if cfg!(feature = "capacity-five") {
     500
@@ -64,12 +66,23 @@ pub fn plan(budget: u64, n: u64) -> Result<u64> {
     narrow(budget as u128 * 100_000 / divisor / 25 * 25)
 }
 
+/// Weight is 100% of the productive exposure surrendered by this award.
 pub fn weight(d: u64, refined: u64, post: u64) -> Result<u64> {
-    require!(post >= refined && post != 0, Fault::Math);
-    // Divide the full product before multiplying by 7, retaining its residue.
-    let n = d as u128 * refined as u128;
-    let b = post as u128;
-    narrow(((n / b) * 7 + (n % b) * 7 / b) / 10)
+    portion(d, refined, post)
+}
+
+/// Only surviving weights participate after a missed expiry. Apply the cap
+/// and survivor fraction together so there is only one effective floor.
+fn reward_cap(gain: u64, active: u64, cutoff: u64) -> u128 {
+    let bps = u128::from(REWARD_CAP_BPS);
+    if cutoff <= active {
+        return u128::from(gain) * bps / 10_000;
+    }
+    // gain * active fits u128. Multiplying by bps first might overflow.
+    // Split off whole multiples of the divisor and keep the full residue.
+    let n = u128::from(gain) * u128::from(active);
+    let d = 10_000 * u128::from(cutoff);
+    (n / d) * bps + (n % d) * bps / d
 }
 
 pub fn accrued(w: u64, start: u128, end: u128) -> Result<u64> {
@@ -338,8 +351,7 @@ impl Protocol {
         let w = self.active_weight;
         let mut minted = 0;
         if w > 0 && supply > 0 {
-            // Apply the pre-expiry cap per unit of weight, then floor once.
-            let max = gain as u128 * w as u128 / (5 * w.max(self.cutoff_weight) as u128);
+            let max = reward_cap(gain, w, self.cutoff_weight);
             // Compare before multiplying, including near the native factor limit.
             let q = if delta >= (max * FACTOR).div_ceil(w as u128) {
                 max as u64

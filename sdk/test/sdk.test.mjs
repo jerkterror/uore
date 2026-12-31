@@ -84,7 +84,7 @@ test('README redemption and bonus use the native example balances', () => {
     nativeFee: ORE / 2n,
     remainder: 0n,
   })
-  assert.equal(bonusWeight(state, ORE), 13988808952n)
+  assert.equal(bonusWeight(state, ORE), 19984012789n)
   assert.equal(bonusWeight(state, 1n), 0n)
   assert.equal(bonusWeight({ ...state, refined: 0n }, ORE), 0n)
 })

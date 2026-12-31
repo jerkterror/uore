@@ -1,6 +1,6 @@
 {
   "name": "@liquore/sdk",
-  "version": "0.1.0-preview.1",
+  "version": "0.1.0-preview.2",
   "private": true,
   "description": "Experimental TypeScript client for the liquORE protocol",
   "type": "module",

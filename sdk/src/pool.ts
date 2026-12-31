@@ -5,6 +5,7 @@ export const MAX_EPOCHS = 30
 export const DEFAULT_EPOCHS = 7
 export const LAST_EPOCH = 100
 export const ROUNDS_PER_DAY = 1_100
+export const REWARD_CAP_BPS = 1_500
 export const BONUS_DAYS = 180
 const BPS = 10_000n
 
@@ -50,7 +51,7 @@ export function capacityOpen(pool: Pool) {
   return pool.unrefined * BPS < pool.globalUnrefined * BigInt(pool.capacityBps)
 }
 
-/** Resulting temporary weight for a new award. No extra principal is created. */
+/** 100% of surrendered productive exposure. Funding is capped separately. */
 export function bonusWeight(pool: Pool, award: bigint) {
   const before = netBacking(pool)
   if (!u64(award) || !u64(pool.supply) || !before) return 0n
@@ -62,7 +63,7 @@ export function bonusWeight(pool: Pool, award: bigint) {
   const issued = ((after - before) * pool.supply) / before
   u64(pool.supply + issued)
   if (issued === 0n) return 0n
-  return (7n * award * pool.refined) / (10n * after)
+  return (award * pool.refined) / after
 }
 
 export function minimumBurn(supply: bigint) {

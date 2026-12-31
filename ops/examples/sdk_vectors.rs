@@ -169,7 +169,7 @@ fn main() {
         json!({
             "program":ID.to_string(), "user":user.to_string(), "oreSlot":ORE_SLOT,
             "length":LENGTH,"minimum":MIN_COMMITMENT,"last":LAST_PILOT_EPOCH,"defaultDays":DEFAULT_BOOKING,
-            "maxDays":MAX_BOOKING,"term":TERM,"reserve":RESERVE,"capacity":CAPACITY_BPS,"budgets":budgets,
+            "maxDays":MAX_BOOKING,"term":TERM,"rewardCapBps":REWARD_CAP_BPS,"reserve":RESERVE,"capacity":CAPACITY_BPS,"budgets":budgets,
             "ids":ids, "commit":commits, "open":instruction(calls::create_epoch(4,user)), "collect":collect,
             "refund":instruction(refund_instruction(4,user)), "sync":instruction(sync_instruction()),
             "redeem":instruction(calls::redemption(user,exit)),
@@ -180,7 +180,7 @@ fn main() {
                 prices(10_001, 80_000, 80_001, ORE*20, 99),
                 prices(1_000_000*ORE, 1_010_000*ORE, 2_000_000*ORE, 1_000_000*ORE, ORE)
             ],
-            "banks":[bank(0,0),bank(10*ORE,0),bank(500*ORE,0),bank(250*ORE,500*ORE)]
+            "banks":[bank(0,0),bank(10*ORE,0),bank(500*ORE,0),bank(250*ORE,500*ORE),bank(u64::MAX-1,u64::MAX)]
         })
     );
 }

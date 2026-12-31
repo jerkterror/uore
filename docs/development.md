@@ -27,7 +27,7 @@ cargo run --locked -p liquore-ops -- version
 cargo run --locked -p liquore-ops -- --help
 ```
 
-`version` reports the program ID, rounds per mining day, ownership limit, initialization mode, ORE deployment slot and expected executable digest. A normal development build returns `null` for the digest. Such a client can run these commands but refuses RPC work.
+`version` reports the program ID, rounds per mining day, ownership limit, reward cap in basis points, eligibility in seconds, initialization mode, ORE deployment slot and expected executable digest. A normal development build returns `null` for the digest. Such a client can run these commands but refuses RPC work.
 
 ## Verify a redemption quote
 
@@ -61,7 +61,7 @@ CAPACITY_FIVE=1 npm run test:rust
 
 The parity tests use Rust to serialize account layouts and construct expected instruction bytes. They compare deployment budgets, pricing, reserve limits, bonus weight, pending native income, mandatory synchronization and account permissions. No validator or RPC endpoint is required for these checks.
 
-Start a fresh test ledger when moving from 1,000 to 1,100 rounds per mining day. Existing commitments use round boundaries from the build that accepted them.
+Use the program, operator tools and SDK from the same revision. Start a fresh test ledger when changing the mining schedule or reward rules. Recorded weights and funded shares reflect the rules that produced them.
 
 ## Program and interface
 

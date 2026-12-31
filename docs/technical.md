@@ -204,18 +204,18 @@ Alice keeps her quarter of the remaining entitlements for that mining day. If 0.
 
 ## Mining rewards
 
-New mining introduces productive unrefined ORE. The incoming miner also acquires a share of older refined ORE, which earns no additional refining income. The reward mechanism compensates part of the productive exposure shared with existing holders. **The 70% factor determines reward weight.** There is no promised return on SOL or upfront token bonus.
+New mining introduces productive unrefined ORE. The incoming miner also acquires a share of older refined ORE, which earns no additional refining income. **Reward weight equals 100% of the productive exposure shared with existing holders.** The weight sets a target for future income. Actual compensation depends on refining income, the 15% pool-wide cap, the eligibility window and rounding. There is no upfront bonus or guaranteed recovery of forgone yield.
 
 ### Weight and eligibility
 
 When existing supply and newly issued principal are both positive, compute the [round weight](../programs/uore_epoch/src/math.rs) once using the pre-award refined amount and post-award net backing.
 
 ```text
-round weight = floor(7 × D × R / (10 × B_after))
+round weight = floor(D × R / B_after)
 epoch weight = sum of qualifying round weights
 ```
 
-The 1 ORE award in the previous example adds about 0.13988809 ORE-equivalent of weight. This number cannot be transferred, redeemed or collected. It is a temporary input to the allocation of future income. The first contribution receives no weight because it improves no existing holder’s position.
+The 1 ORE award in the previous example adds 0.19984012789 ORE-equivalent of weight. This number cannot be transferred, redeemed or collected. It is a temporary input to the allocation of future income. The first contribution receives no weight because it improves no existing holder’s position.
 
 At the end of a mining day with deployments, `finalize_epoch` synchronizes prior income before recording the current index and adding its weight. Activation uses the transaction’s timestamp. A delayed finalization cannot claim earlier income. Eligibility lasts **15,552,000 seconds (180 days)** from activation. A mining day with zero weight skips the queue.
 
@@ -225,14 +225,16 @@ At the end of a mining day with deployments, `finalize_epoch` synchronizes prior
 
 ```text
 target = floor(W × ΔF / 2^48)
-cap    = floor(G / 5)
+cap    = floor(3 × G / 20)
 Q      = min(target, cap)
 E      = floor(Q × S / (B - Q))
 ```
 
+The cap limits all active mining days together to **15% of newly recognized refining income per synchronization**. Existing shares retain at least 85% of that income. When the target exceeds the cap, active weights share the available amount proportionally.
+
 Funding requires live weight and supply. A positive allocation requires `Q < B`. Issuing `E` shares to the reward account gives them at most `Q` of current backing, since `E × B / (S + E) ≤ Q`. The program never deducts `Q` from backing a second time. The unpaid portion of a target does not create debt. No deposited SOL, returned SOL, mining principal, token donation or projected yield qualifies as refining income.
 
-For example, suppose 10 ORE of new income brings backing to 1,010 ORE while supply is 1,000 shares. A target of 3 ORE is capped at 2 ORE. The program issues 1.98412698412 shares. They participate immediately in future changes to the exchange rate.
+For example, suppose 10 ORE of new income brings backing to 1,010 ORE while supply is 1,000 shares. A target of 3 ORE is capped at 1.5 ORE. The program issues 1.48735746157 shares. They participate immediately in future changes to the exchange rate.
 
 ### Index and expiration
 
@@ -254,10 +256,10 @@ At or after the deadline, `finalize_rebate` freezes the current funded index and
 **Missed synchronization.** A current treasury value cannot establish exactly when income arrived within a missed interval. The expired record keeps its last funded index. It can miss a portion of income earned before its deadline. On the first subsequent observation, the income cap for surviving weights becomes
 
 ```text
-floor(G × surviving weight / (5 × weight before the first expiry))
+floor(3 × G × surviving weight / (20 × weight before the first expiry))
 ```
 
-The original denominator applies to both parts of a settlement split at an earlier checkpoint. The first live observation clears the cutoff even with no payout. This prevents survivors from inheriting the expired share of the cap. Anyone can synchronize before the deadline. Reliable callers still matter because unfunded income and already minted entitlements have different treatment.
+The formula rounds down only once. If 40% of the original weight survives, the maximum allocation for that observation is 6% of new income. The original denominator applies to both parts of a settlement split at an earlier checkpoint. The first live observation clears the cutoff even with no payout. This prevents survivors from inheriting the expired share of the cap. Anyone can synchronize before the deadline. Reliable callers still matter because unfunded income and already minted entitlements have different treatment.
 
 ## Collection and refunds
 

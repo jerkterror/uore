@@ -350,6 +350,8 @@ fn main() -> Result<()> {
             "program": ID.to_string(),
             "ore_deployment_slot": uore_epoch::ORE_SLOT,
             "capacity_bps": uore_epoch::CAPACITY_BPS,
+            "reward_cap_bps": uore_epoch::REWARD_CAP_BPS,
+            "reward_seconds": uore_epoch::TERM,
             "rounds_per_mining_day": uore_epoch::LENGTH,
             "authenticated": cfg!(feature = "authenticated-init"),
             "expected_sha256": option_env!("LIQUORE_REVIEWED_ELF_SHA256"),

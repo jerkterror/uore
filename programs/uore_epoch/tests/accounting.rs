@@ -82,17 +82,17 @@ fn observed_income_and_cutoff_do_not_leak() {
     assert!(p.expire(&mut b, TERM + 5).is_err());
     assert!(p.fund(TERM + 1, FACTOR * 2, 600, 1100, 1000, true).is_err());
     p.expire(&mut a, TERM + 1).unwrap();
-    // G=100. Survivor gets at most 40% of the 20-unit cap.
+    // G=100. Survivor gets at most 40% of the 15-unit cap.
     assert_eq!(
         p.fund(TERM + 2, FACTOR * 2, 600, 1100, 1000, true).unwrap(),
-        7
+        5
     );
     assert_eq!(a.rewards(&p, TERM + 2).unwrap(), 60);
-    assert!(b.rewards(&p, TERM + 2).unwrap() <= 7);
+    assert_eq!(b.rewards(&p, TERM + 2).unwrap(), 5);
     p.expire(&mut b, TERM + 3).unwrap();
     assert_eq!((p.head, p.tail, p.active_weight), (0, 0, 0));
     assert_eq!(
-        p.fund(TERM + 4, FACTOR * 3, 700, 1200, 1007, true).unwrap(),
+        p.fund(TERM + 4, FACTOR * 3, 700, 1200, 1005, true).unwrap(),
         0
     );
 }
@@ -126,7 +126,7 @@ fn aggregate_conservation_randomized() {
             df += random() as u128 % FACTOR;
             let b = 10_000_000 + g;
             let m = p.fund(t, df, g, b, s, true).unwrap();
-            assert!(m as u128 * b as u128 <= ((gain / 5) as u128) * (s + m) as u128);
+            assert!(m as u128 * b as u128 <= (u128::from(gain) * 3 / 20) * (s + m) as u128);
             s += m;
             assert_eq!(p.fund(t, df, g, b, s, true).unwrap(), 0);
             let total = e.rewards(&p, t).unwrap();
@@ -174,7 +174,7 @@ fn overlapping_epochs_conserve_the_funded_vault_across_turnover() {
         let minted = p.fund(now, factor, refined, backing, supply, true).unwrap();
         supply += minted;
         if prior_weight > 0 {
-            let cap = gain as u128 * p.active_weight as u128 / (5 * prior_weight as u128);
+            let cap = 3 * gain as u128 * p.active_weight as u128 / (20 * prior_weight as u128);
             assert!(minted as u128 * backing as u128 <= cap * supply as u128);
         } else {
             assert_eq!(minted, 0);
@@ -227,15 +227,15 @@ fn dust_only_sync_does_not_consume_interval() {
         )
         .unwrap();
     }
-    assert!(p.funded > 0 && p.funded <= 20);
+    assert!(p.funded > 0 && p.funded <= 15);
     assert!(p.fund(101, 0, 0, 1100, 1000, true).is_err());
 }
 #[test]
 fn arithmetic_boundaries() {
-    assert_eq!(
-        weight(u64::MAX, u64::MAX, u64::MAX).unwrap(),
-        (u64::MAX as u128 * 7 / 10) as u64
-    );
+    assert_eq!(weight(u64::MAX, u64::MAX, u64::MAX).unwrap(), u64::MAX);
+    assert_eq!(weight(11, 3, 5).unwrap(), 6);
+    assert!(weight(1, 0, 0).is_err());
+    assert!(weight(1, 3, 2).is_err());
     assert_eq!(accrued(u64::MAX, 0, UNIT).unwrap(), u64::MAX);
     assert!(accrued(u64::MAX, 0, u128::MAX).is_err());
     assert!(accrued(3, 5, 4).is_err());
@@ -414,7 +414,7 @@ fn repeat_redemption_stops_at_native_granularity() {
 
 #[test]
 fn no_mining_two_keeper_cutoff() {
-    // A single 10 ORE observation is eligible for 2 ORE if seen in time.
+    // A single 10 ORE observation is eligible for 1.5 ORE if seen in time.
     // Compare a silent keeper, a second permissionless payer and repeated calls.
     for keepers in [0, 1, 2] {
         let mut p = Protocol::default();
@@ -440,7 +440,8 @@ fn no_mining_two_keeper_cutoff() {
         if keepers == 0 {
             assert_eq!(value, 0)
         } else {
-            assert!((2 * RESERVE - 2..=2 * RESERVE).contains(&value));
+            let cap = 3 * RESERVE / 2;
+            assert!((cap - 2..=cap).contains(&value));
         }
     }
 }
@@ -454,10 +455,10 @@ fn cutoff_batches_preserve_original_cap() {
     p.activate(&mut b, Some(&mut a), 2).unwrap();
     p.activate(&mut c, Some(&mut b), 3).unwrap();
     p.expire(&mut a, TERM + 2).unwrap();
-    assert!(p.fund(TERM + 2, FACTOR, 100, 1000, 998, false).is_err());
+    assert!(p.fund(TERM + 2, FACTOR, 100, 1000, 999, false).is_err());
     p.expire(&mut b, TERM + 2).unwrap();
-    assert_eq!(p.fund(TERM + 2, FACTOR, 100, 1000, 998, false).unwrap(), 2);
-    assert_eq!(c.rewards(&p, TERM + 2).unwrap(), 2);
+    assert_eq!(p.fund(TERM + 2, FACTOR, 100, 1000, 999, false).unwrap(), 1);
+    assert_eq!(c.rewards(&p, TERM + 2).unwrap(), 1);
     assert_eq!(
         a.rewards(&p, i64::MAX).unwrap() + b.rewards(&p, i64::MAX).unwrap(),
         0
@@ -475,7 +476,7 @@ fn post_expiry_sync_with_no_payout_closes_only_the_cutoff_interval() {
         p.expire(&mut old, TERM).unwrap();
         assert_eq!(p.cutoff_weight, 100);
 
-        // At most 10% of the old 20% cap is eligible up to this observation.
+        // At most 10% of the pre-expiry 15% cap is eligible up to this observation.
         // Even if that rounds to zero, the next interval belongs to live alone.
         let f = FACTOR * dust as u128 / 10;
         assert_eq!(p.fund(TERM, f, dust, 1000 + dust, 1000, false).unwrap(), 0);
@@ -493,11 +494,39 @@ fn post_expiry_sync_with_no_payout_closes_only_the_cutoff_interval() {
                 false,
             )
             .unwrap();
-        assert_eq!(n, 20 * 1000 / (1080 + dust));
+        assert_eq!(n, 15 * 1000 / (1085 + dust));
         assert_eq!(live.rewards(&p, TERM + 1).unwrap(), n);
         assert_eq!(old.rewards(&p, i64::MAX).unwrap(), 0);
     }
 }
+#[test]
+fn reward_cap_uses_one_floor_across_the_full_range() {
+    assert_eq!(REWARD_CAP_BPS, 1_500);
+    let max = u64::MAX;
+    for (gain, active, cutoff, expected) in [
+        (100, 14, 0, 14),
+        (100, 15, 0, 15),
+        (100, 16, 0, 15),
+        // Rounding either the cap or the survivor share first would yield zero.
+        (9, 3, 4, 1),
+        // Multiplying gain * active * 3 directly would overflow u128.
+        (max, max - 1, max, ((max - 1) as u128 * 3 / 20) as u64),
+    ] {
+        let mut p = Protocol {
+            active_weight: active,
+            cutoff_weight: cutoff,
+            ..Default::default()
+        };
+        // S = B - Q makes the share count equal to the funded value.
+        let supply = gain - expected;
+        assert_eq!(
+            p.fund(1, FACTOR, gain, gain, supply, true).unwrap(),
+            expected
+        );
+        assert_eq!(p.fund(1, FACTOR, gain, gain, gain, false).unwrap(), 0);
+    }
+}
+
 #[test]
 fn frequent_sync_bounds_and_maximum_issuance() {
     let mut p = Protocol {
@@ -514,7 +543,7 @@ fn frequent_sync_bounds_and_maximum_issuance() {
             true,
         )
         .unwrap();
-    assert_eq!(max, MAX_BACKING / 4);
+    assert_eq!(max, MAX_BACKING * 3 / 17);
     assert_eq!(
         p.fund(
             1,
@@ -536,7 +565,7 @@ fn frequent_sync_bounds_and_maximum_issuance() {
     let mut lost = 0u128;
     for i in 1..=steps {
         let g = 10 * RESERVE * i / steps;
-        let q = (g - p.recognized_refined) / 5;
+        let q = 3 * (g - p.recognized_refined) / 20;
         let b = 600 * RESERVE + g;
         let f = FACTOR / 64 * i as u128 / steps as u128;
         let mint = p.fund(1, f, g, b, s, false).unwrap();
