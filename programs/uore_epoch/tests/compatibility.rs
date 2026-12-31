@@ -35,7 +35,7 @@ fn verified_native_snapshot() {
             ore_api::ID,
             ORE_SLOT,
             true,
-            "d9b06bae9910a382b0499642d8588bf915e133ec4a04f170133316b06238fe65",
+            "019acb3239049b2480820669dba7ea332276afec939707a8cb5767d77eff4eeb",
         ),
         (
             7,
@@ -78,6 +78,16 @@ fn verified_native_snapshot() {
         }
         assert_eq!(actual, digest, "executable changed for {program}");
         println!("verified {program} {actual}");
+        if program == ore_api::ID {
+            if let Some(path) = std::env::var_os("ORE_ELF") {
+                let local = std::fs::read(path).expect("read ORE_ELF");
+                assert!(
+                    local == code,
+                    "rebuilt ORE differs from the deployed payload"
+                );
+                println!("matched all {} bytes of the ORE rebuild", code.len());
+            }
+        }
     }
     assert_eq!(owner(2), spl_token::ID);
     let ore = spl_token::state::Mint::unpack(&data(2)).unwrap();

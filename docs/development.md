@@ -107,6 +107,24 @@ The [local lifecycle tests](../tests/native/tests/lifecycle.rs) load the capture
 
 Other cases cover wallet resumption, collection, keeper takeover, external checkpointing and redemption by a transferee. The test adapter confirms serialized transaction bytes survive conversion between SDK versions. These tests cannot establish future rewards, production uptime or independent security assurance.
 
+### Reproduce the ORE executable
+
+The December 30, 2026 ORE build at slot 487,613,402 matched all 289,640 bytes of the deployed payload. To repeat the comparison, start in the liquORE repository after saving a finalized snapshot. The upstream checkout uses Rust 1.88.0.
+
+```sh
+ore_src="$(mktemp -d)"
+git clone https://github.com/regolith-labs/ore.git "$ore_src"
+(
+  cd "$ore_src" &&
+  git checkout --detach 6fd96c3978b74dd53b8123f1491f559067c23a9f &&
+  cargo build-sbf --manifest-path program/Cargo.toml \
+    --arch v3 --tools-version v1.57 -- --locked
+)
+ORE_ELF="$ore_src/target/deploy/ore.so" ./scripts/check-native.sh
+```
+
+With `ORE_ELF` set to an absolute path, the check also compares every byte after the 45-byte loader header, including trailing zeros. The standard digest check still runs. The Rust workspace retains `ore-api` 3.9.2 because the [upstream changes](https://github.com/regolith-labs/ore/compare/eb203d5bfe950058039bc1e5e7850b05074acd8a...6fd96c3978b74dd53b8123f1491f559067c23a9f) leave the account layouts and instructions liquORE uses unchanged.
+
 ## Local client
 
 The [CLI](../ops/src/main.rs) connects only to loopback. It rejects known public ledger IDs, redirects and an unreviewed program image. These commands assume a separately prepared local ledger with the required programs and accounts. The in-memory tests above do not start a persistent RPC server.

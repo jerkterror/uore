@@ -2,7 +2,7 @@ import { address, getAddressDecoder } from '@solana/addresses'
 import { PROGRAM, LOADER, TOKEN, NATIVE, poolAddresses } from './instructions.js'
 import { check, readState, type PoolView } from './state.js'
 
-export const ORE_SLOT = 477_546_227n
+export const ORE_SLOT = 487_613_402n
 const CLOCK = 'SysvarC1ock11111111111111111111111111111111'
 const SYSVAR = 'Sysvar1111111111111111111111111111111111111'
 const SYSTEM = '11111111111111111111111111111111'
