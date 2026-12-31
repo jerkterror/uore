@@ -17,7 +17,7 @@ The token does not rebase. If net backing per share rises from 1 to 1.1 ORE, a w
 
 1. **Mine.** Commit at least 0.01 SOL per future [mining day](docs/technical.md#mining-days). Each spans 1,100 ORE rounds, usually about 24 hours. The pool deploys equally across 25 tiles and reuses returned SOL within that mining day. Mining spends SOL. Commitments cannot be cancelled.
 2. **Collect.** Collect and transfer your proportional shares after each settled round. Claim unused SOL once the mining day is finalized.
-3. **Earn rewards.** Qualifying miners can earn [additional shares](docs/technical.md#mining-rewards) for 180 days after their mining day is finalized. Up to 20% of new refining income funds rewards. Funded shares are immediately collectible and never expire.
+3. **Earn rewards.** [Reward weight](docs/technical.md#mining-rewards) equals 100% of the productive exposure miners share with existing holders. Each mining day qualifies for 180 days after finalization. Rewards across all days share a cap of 15% of new refining income. Funded shares are immediately collectible and never expire.
 4. **Redeem.** Any holder can burn shares for ORE. The smallest native claim is 0.01% of the entire miner position. Smaller balances remain transferable.
 
 ## Questions for the ORE community

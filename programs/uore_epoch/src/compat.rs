@@ -6,7 +6,7 @@ use solana_program::hash::hash;
 
 pub const LOADER: Pubkey = pubkey!("BPFLoaderUpgradeab1e11111111111111111111111");
 pub const ENTROPY: Pubkey = pubkey!("3jSkUuYBoJzQPMEzTvkDFXCZUBksPamrVhrnHR9igu2X");
-pub const ORE_SLOT: u64 = 477_546_227;
+pub const ORE_SLOT: u64 = 487_613_402;
 pub const ENTROPY_SLOT: u64 = 428_925_245;
 pub const CONFIG_HASH: [u8; 32] = [
     133, 71, 97, 32, 239, 160, 122, 12, 210, 237, 191, 163, 70, 130, 177, 49, 189, 77, 65, 20, 60,

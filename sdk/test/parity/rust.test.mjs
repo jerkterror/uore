@@ -11,6 +11,7 @@ import {
   MIN_COMMITMENT,
   ORE,
   ROUNDS_PER_DAY,
+  REWARD_CAP_BPS,
   bonusWeight,
   capacityOpen,
   netBacking,
@@ -44,6 +45,8 @@ test('program parameters and every remaining round count match Rust', () => {
   assert.equal(rust.defaultDays, DEFAULT_EPOCHS)
   assert.equal(rust.maxDays, MAX_EPOCHS)
   assert.equal(rust.term, BONUS_DAYS * DAY_SECONDS)
+  assert.equal(rust.rewardCapBps, REWARD_CAP_BPS)
+  assert.equal(REWARD_CAP_BPS, 1500)
   assert.equal(BigInt(rust.reserve), ORE)
   assert.equal(rust.capacity, process.env.CAPACITY_FIVE === '1' ? 500 : 250)
   rust.budgets.forEach((gross, i) => assert.equal(planDeployment(MIN_COMMITMENT, i + 1), BigInt(gross)))

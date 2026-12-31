@@ -27,7 +27,7 @@ cargo run --locked -p liquore-ops -- version
 cargo run --locked -p liquore-ops -- --help
 ```
 
-`version` reports the program ID, rounds per mining day, ownership limit, initialization mode, ORE deployment slot and expected executable digest. A normal development build returns `null` for the digest. Such a client can run these commands but refuses RPC work.
+`version` reports the program ID, rounds per mining day, ownership limit, reward cap in basis points, eligibility in seconds, initialization mode, ORE deployment slot and expected executable digest. A normal development build returns `null` for the digest. Such a client can run these commands but refuses RPC work.
 
 ## Verify a redemption quote
 
@@ -61,7 +61,7 @@ CAPACITY_FIVE=1 npm run test:rust
 
 The parity tests use Rust to serialize account layouts and construct expected instruction bytes. They compare deployment budgets, pricing, reserve limits, bonus weight, pending native income, mandatory synchronization and account permissions. No validator or RPC endpoint is required for these checks.
 
-Start a fresh test ledger when moving from 1,000 to 1,100 rounds per mining day. Existing commitments use round boundaries from the build that accepted them.
+Use the program, operator tools and SDK from the same revision. Start a fresh test ledger when changing the mining schedule or reward rules. Recorded weights and funded shares reflect the rules that produced them.
 
 ## Program and interface
 
@@ -106,6 +106,24 @@ The [snapshot check](../programs/uore_epoch/tests/compatibility.rs) fails on une
 The [local lifecycle tests](../tests/native/tests/lifecycle.rs) load the captured executables with disposable accounts. One round runs ORE reset using controlled board, clock and Entropy inputs. A separate test spends from the 0.01 SOL minimum across all 1,100 rounds of a mining day, verifies that early refunds fail and reconciles the final refund. It uses controlled awards and executes the deployment, checkpoint and settlement instructions each round.
 
 Other cases cover wallet resumption, collection, keeper takeover, external checkpointing and redemption by a transferee. The test adapter confirms serialized transaction bytes survive conversion between SDK versions. These tests cannot establish future rewards, production uptime or independent security assurance.
+
+### Reproduce the ORE executable
+
+The December 30, 2026 ORE build at slot 487,613,402 matched all 289,640 bytes of the deployed payload. To repeat the comparison, start in the liquORE repository after saving a finalized snapshot. The upstream checkout uses Rust 1.88.0.
+
+```sh
+ore_src="$(mktemp -d)"
+git clone https://github.com/regolith-labs/ore.git "$ore_src"
+(
+  cd "$ore_src" &&
+  git checkout --detach 6fd96c3978b74dd53b8123f1491f559067c23a9f &&
+  cargo build-sbf --manifest-path program/Cargo.toml \
+    --arch v3 --tools-version v1.57 -- --locked
+)
+ORE_ELF="$ore_src/target/deploy/ore.so" ./scripts/check-native.sh
+```
+
+With `ORE_ELF` set to an absolute path, the check also compares every byte after the 45-byte loader header, including trailing zeros. The standard digest check still runs. The Rust workspace retains `ore-api` 3.9.2 because the [upstream changes](https://github.com/regolith-labs/ore/compare/eb203d5bfe950058039bc1e5e7850b05074acd8a...6fd96c3978b74dd53b8123f1491f559067c23a9f) leave the account layouts and instructions liquORE uses unchanged.
 
 ## Local client
 

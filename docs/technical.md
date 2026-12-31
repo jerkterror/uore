@@ -138,7 +138,7 @@ The budget account must cover unpaid SOL. Normal commitments and deployments als
 All three steps are permissionless. A keeper pays to submit the transaction. The program derives the financial outcome. Only one deployed round can await settlement across the entire pool.
 
 1. **Deploy.** Check the canonical open board, matching round PDA, mining day ID, capacity, native versions, recovery state and operating reserve. Synchronize eligible income. Stage only the permitted gross amount and invoke ORE for all 25 tiles. Read the miner back and compare its round, tile array, prior checkpoint, actual deployment delta and prior balances. Store the gross amount, mining day ID, provisional deadline and return baselines.
-2. **Checkpoint.** Wait until the board advances. If another caller already checkpointed the miner, verify the state directly. Otherwise call the [native checkpoint](https://github.com/regolith-labs/ore/blob/eb203d5bfe950058039bc1e5e7850b05074acd8a/program/src/checkpoint.rs) and read the miner again. Both round IDs must match the outstanding deployment. A successful call alone is insufficient. An expired round may advance its checkpoint ID with zero credit.
+2. **Checkpoint.** Wait until the board advances. If another caller already checkpointed the miner, verify the state directly. Otherwise call the [native checkpoint](https://github.com/regolith-labs/ore/blob/6fd96c3978b74dd53b8123f1491f559067c23a9f/program/src/checkpoint.rs) and read the miner again. Both round IDs must match the outstanding deployment. A successful call alone is insufficient. An expired round may advance its checkpoint ID with zero credit.
 3. **Settle.** Require the matching checkpoint. Verify the increase in lifetime SOL returned, the actual lamports received by the authority and the maximum gross exposure. Price only the new unrefined award. Allocate the permanent share if needed, mint the balance to principal escrow, record the reward weight and transfer verified SOL back to the originating budget. Reconcile custody and clear the outstanding round in the same transaction.
 
 Settlement can run after an independent native checkpoint. It never requires the participant accounts. Processing the same award again fails because the stored deployment has been cleared.
@@ -164,7 +164,7 @@ The [shared accounting crate](../crates/accounting/src/lib.rs) implements pricin
 
 ### Backing and exchange rate
 
-The treasury publishes a cumulative refining factor. ORE stores the factor last applied to the miner. The [native miner implementation](https://github.com/regolith-labs/ore/blob/eb203d5bfe950058039bc1e5e7850b05074acd8a/api/src/state/miner.rs) uses signed fixed-point values with 48 fractional bits. With nonnegative raw factor readings `F` and `F_seen`, the wrapper computes
+The treasury publishes a cumulative refining factor. ORE stores the factor last applied to the miner. The [native miner implementation](https://github.com/regolith-labs/ore/blob/6fd96c3978b74dd53b8123f1491f559067c23a9f/api/src/state/miner.rs) uses signed fixed-point values with 48 fractional bits. With nonnegative raw factor readings `F` and `F_seen`, the wrapper computes
 
 ```text
 pending = floor((F - F_seen) × U / 2^48)
@@ -204,18 +204,18 @@ Alice keeps her quarter of the remaining entitlements for that mining day. If 0.
 
 ## Mining rewards
 
-New mining introduces productive unrefined ORE. The incoming miner also acquires a share of older refined ORE, which earns no additional refining income. The reward mechanism compensates part of the productive exposure shared with existing holders. **The 70% factor determines reward weight.** There is no promised return on SOL or upfront token bonus.
+New mining introduces productive unrefined ORE. The incoming miner also acquires a share of older refined ORE, which earns no additional refining income. **Reward weight equals 100% of the productive exposure shared with existing holders.** The weight sets a target for future income. Actual compensation depends on refining income, the 15% pool-wide cap, the eligibility window and rounding. There is no upfront bonus or guaranteed recovery of forgone yield.
 
 ### Weight and eligibility
 
 When existing supply and newly issued principal are both positive, compute the [round weight](../programs/uore_epoch/src/math.rs) once using the pre-award refined amount and post-award net backing.
 
 ```text
-round weight = floor(7 × D × R / (10 × B_after))
+round weight = floor(D × R / B_after)
 epoch weight = sum of qualifying round weights
 ```
 
-The 1 ORE award in the previous example adds about 0.13988809 ORE-equivalent of weight. This number cannot be transferred, redeemed or collected. It is a temporary input to the allocation of future income. The first contribution receives no weight because it improves no existing holder’s position.
+The 1 ORE award in the previous example adds 0.19984012789 ORE-equivalent of weight. This number cannot be transferred, redeemed or collected. It is a temporary input to the allocation of future income. The first contribution receives no weight because it improves no existing holder’s position.
 
 At the end of a mining day with deployments, `finalize_epoch` synchronizes prior income before recording the current index and adding its weight. Activation uses the transaction’s timestamp. A delayed finalization cannot claim earlier income. Eligibility lasts **15,552,000 seconds (180 days)** from activation. A mining day with zero weight skips the queue.
 
@@ -225,14 +225,16 @@ At the end of a mining day with deployments, `finalize_epoch` synchronizes prior
 
 ```text
 target = floor(W × ΔF / 2^48)
-cap    = floor(G / 5)
+cap    = floor(3 × G / 20)
 Q      = min(target, cap)
 E      = floor(Q × S / (B - Q))
 ```
 
+The cap limits all active mining days together to **15% of newly recognized refining income per synchronization**. Existing shares retain at least 85% of that income. When the target exceeds the cap, active weights share the available amount proportionally.
+
 Funding requires live weight and supply. A positive allocation requires `Q < B`. Issuing `E` shares to the reward account gives them at most `Q` of current backing, since `E × B / (S + E) ≤ Q`. The program never deducts `Q` from backing a second time. The unpaid portion of a target does not create debt. No deposited SOL, returned SOL, mining principal, token donation or projected yield qualifies as refining income.
 
-For example, suppose 10 ORE of new income brings backing to 1,010 ORE while supply is 1,000 shares. A target of 3 ORE is capped at 2 ORE. The program issues 1.98412698412 shares. They participate immediately in future changes to the exchange rate.
+For example, suppose 10 ORE of new income brings backing to 1,010 ORE while supply is 1,000 shares. A target of 3 ORE is capped at 1.5 ORE. The program issues 1.48735746157 shares. They participate immediately in future changes to the exchange rate.
 
 ### Index and expiration
 
@@ -254,10 +256,10 @@ At or after the deadline, `finalize_rebate` freezes the current funded index and
 **Missed synchronization.** A current treasury value cannot establish exactly when income arrived within a missed interval. The expired record keeps its last funded index. It can miss a portion of income earned before its deadline. On the first subsequent observation, the income cap for surviving weights becomes
 
 ```text
-floor(G × surviving weight / (5 × weight before the first expiry))
+floor(3 × G × surviving weight / (20 × weight before the first expiry))
 ```
 
-The original denominator applies to both parts of a settlement split at an earlier checkpoint. The first live observation clears the cutoff even with no payout. This prevents survivors from inheriting the expired share of the cap. Anyone can synchronize before the deadline. Reliable callers still matter because unfunded income and already minted entitlements have different treatment.
+The formula rounds down only once. If 40% of the original weight survives, the maximum allocation for that observation is 6% of new income. The original denominator applies to both parts of a settlement split at an earlier checkpoint. The first live observation clears the cutoff even with no payout. This prevents survivors from inheriting the expired share of the cap. Anyone can synchronize before the deadline. Reliable callers still matter because unfunded income and already minted entitlements have different treatment.
 
 ## Collection and refunds
 
@@ -294,7 +296,7 @@ ORE out    = claimed U + claimed R - fee(claimed U, G₀)
 
 For the original 1,000-share position before the new mining award, a 50 bps claim burns 5 shares. It claims 5 unrefined and 1.125 refined ORE, pays 0.5 ORE in fees and delivers **5.625 ORE**. The [local pricing example](development.md#verify-a-redemption-quote) reproduces this calculation.
 
-The program checks the burn, expiry, sufficient unlocked supply and positive output. It calls [ORE’s claim instruction](https://github.com/regolith-labs/ore/blob/eb203d5bfe950058039bc1e5e7850b05074acd8a/program/src/claim_ore.rs) and measures the increase in the miner authority’s ORE account. Only that increase can be paid. The measured amount must equal the quote and meet the holder’s floor. Burning shares, transferring ORE and checking the resulting miner and treasury balances are atomic. A failed check rolls the entire instruction back.
+The program checks the burn, expiry, sufficient unlocked supply and positive output. It calls [ORE’s claim instruction](https://github.com/regolith-labs/ore/blob/6fd96c3978b74dd53b8123f1491f559067c23a9f/program/src/claim_ore.rs) and measures the increase in the miner authority’s ORE account. Only that increase can be paid. The measured amount must equal the quote and meet the holder’s floor. Burning shares, transferring ORE and checking the resulting miner and treasury balances are atomic. A failed check rolls the entire instruction back.
 
 Native ORE distributes the fee across the remaining global unrefined balance. The pool’s remaining unrefined ORE can earn some of its own fee. The post-claim baseline retains the pre-fee factor and the reduced unrefined amount. The next observation recognizes this income once.
 
@@ -396,17 +398,19 @@ The [on-chain checks](../programs/uore_epoch/src/compat.rs) bind version-sensiti
 
 | Dependency | Expected deployment slot | Expected upgrade authority | Source used for review |
 | --- | ---: | --- | --- |
-| ORE | 477,546,227 | Present | [eb203d5](https://github.com/regolith-labs/ore/tree/eb203d5bfe950058039bc1e5e7850b05074acd8a) |
+| ORE | 487,613,402 | Present | [6fd96c3](https://github.com/regolith-labs/ore/tree/6fd96c3978b74dd53b8123f1491f559067c23a9f) |
 | Entropy | 428,925,245 | Present | [f26ae03](https://github.com/regolith-labs/entropy/tree/f26ae03cccab6188effb0a170b8123cf4bb54c94) |
 | ORE Mint | 385,580,504 | Absent | [67cbf80](https://github.com/regolith-labs/ore-mint/tree/67cbf80dc5c20d78a44a5169473d806f284297d2) |
 
-A source revision by itself cannot identify what is running. A matching snapshot covers selected accounts at one point in time. Check a fresh finalized observation before relying on those assumptions.
+The [December 30 ORE deployment](https://explorer.solana.com/tx/ZCzV5LWBooymhxrMagZSrJkTRheYew1M2qjzMXGs8LcS2gjaBJXf2MG5nuCvuta7EhkfXuziBrfSYD6QmKpKExx) changed the buyback and reserve sweep paths. The pool uses neither. The [rebuild check](development.md#reproduce-the-ore-executable) matched the deployed ORE payload byte for byte. A matching snapshot covers selected accounts at one point in time. Check a fresh finalized observation before relying on those assumptions.
 
 | Change | Expected effect with this wrapper |
 | --- | --- |
 | Mining configuration or Entropy deployment only | Initialization, new commitments and deployment stop. Existing accounting and exits remain available when the required ORE paths still work. |
 | ORE deployment slot, even with identical code | All paths requiring the pinned ORE deployment stop, including checkpoint, settlement, sync, ordinary mining day finalization and redemption. SPL transfers, funded collection, local reward expiration, eligible refunds and emergency SOL recovery can continue. |
 | New or incompatible wrapper | Reassess each path against the actual deployed program and accounts. Prior behavior is not assured. |
+
+On December 31, 2026 the [ORE upgrade multisig](https://explorer.solana.com/address/Gd31x1kmVyXgtnSaDaeZcCyq7ynWWYTfdLoLej3yE5Wa) required three of four approvals and a [48-hour delay](https://explorer.solana.com/tx/3G2pEd3TFpKTvWvZ7DS8N6mjDvis3XmxHYTgBKmv1ZxM1KPMJMi9wwFaAp2zhVsxSQJL1A3wapaXb23hBZaUdvm). Squads [measures the delay from approval](https://github.com/Squads-Protocol/v4/blob/main/programs/squads_multisig_program/src/instructions/vault_transaction_execute.rs#L61-L71). These upstream settings can change independently of liquORE. Operators should check the current proposal and delay, review the proposed code and settle any open round before the earliest execution time. An approval never changes liquORE’s pins.
 
 A governance delay can outlast the live round’s checkpoint deadline. When a change occurs, identify any open round immediately. A caller may be able to checkpoint directly through ORE if the new native behavior has been independently verified. Confirm actual credited balances. Review pending obligations, replay the replacement on an isolated ledger and prioritize existing claims and refunds before resuming new exposure.
 

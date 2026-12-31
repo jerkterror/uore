@@ -60,6 +60,7 @@ The example assumes a populated pool and a holder with both associated token acc
 The reader compares the full program image on first use. Each read checks the ledger, wrapper deployment header, pinned ORE deployment slot, account identities and layouts, mint controls, clock and settlement baseline. Reads use one confirmed bank for pricing. Supply a minimum slot after confirmation with `readPool(confirmationSlot)`. A stale or inconsistent response fails. A trusted RPC is still required.
 
 - `refined` includes pending native accrual. `pending` shows that component separately.
+- `bonusWeight(pool, award)` returns 100% of the productive exposure shared with existing holders, in raw ORE units. It creates no shares. For 180 days after finalization, all active weights together can receive up to `REWARD_CAP_BPS` (1,500 bps, or 15%) of new refining income. Funded shares remain collectible after expiry.
 - `mintedSupply` is the observed SPL supply. `syncShares` is the projected mandatory reward issuance. `supply` is their sum for the redemption quote. A projection creates no collectible entitlement.
 - A credited round awaiting settlement or an overdue reward expiration prevents a fresh quote. Settle or finalize first, then read again.
 
