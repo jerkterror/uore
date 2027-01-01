@@ -1,4 +1,5 @@
 //! Opt-in local transactions with disposable signers. Run scripts/check-native.sh --lifecycle.
+mod flows;
 mod support;
 use anchor_spl::token::{spl_token, ID as TOKEN};
 use liquore_ops::{calls::*, envelope::*, keeper::Work, runner::*, wallet::*};
@@ -21,6 +22,79 @@ fn native_round() {
         checkpoint(first, owner.pubkey()),
         settle(1),
     );
+}
+
+#[test]
+#[ignore = "needs the native snapshot and local SBF build"]
+fn bootstrap_dust_stays_with_the_original_miner() {
+    let (mut vm, owner, keeper, first) = demo();
+    book(&mut vm, &owner, 1);
+    open(&mut vm, first);
+
+    // The first raw unit is entirely offset by the native minimum fee.
+    send(&mut vm, &keeper, deploy(1, first));
+    reset(&mut vm, first, 1);
+    tx(
+        &mut vm,
+        &[&keeper],
+        &[checkpoint(first, keeper.pubkey()), settle(1)],
+        true,
+    );
+    let p: Protocol = local(&vm, vault().protocol);
+    let day: MiningEpoch = local(&vm, epoch(1));
+    assert_eq!((p.unrefined, day.dust_awards), (1, 1));
+    assert_eq!(
+        (supply(&vm), p.locked, day.principal, day.weight),
+        (0, 0, 0, 0)
+    );
+    let other = commit_batches(&p, first + 1, keeper.pubkey(), 2, 1, MIN_COMMITMENT).unwrap();
+    tx(&mut vm, &[&keeper], &other[0], false);
+    assert!(vm.get_account(&receipt(2, keeper.pubkey())).is_none());
+
+    // Settlement has a zero-net bootstrap path separate from admission().
+    // The next award funds the reserve first, then the original receipt.
+    send(&mut vm, &keeper, deploy(1, first + 1));
+    reset(&mut vm, first + 1, 2 * ONE_ORE);
+    send(&mut vm, &keeper, checkpoint(first + 1, keeper.pubkey()));
+
+    // In a separate snapshot, give the old position one positive net unit.
+    // This must fail the price check and leave the pending round untouched.
+    let mut orphan = vm.clone();
+    let mut miner = get::<Miner>(&orphan, vault().miner);
+    let mut treasury = get::<Treasury>(&orphan, TREASURY_ADDRESS);
+    miner.ore_refined += 1;
+    treasury.total_refined += 1;
+    set(&mut orphan, vault().miner, miner);
+    set(&mut orphan, TREASURY_ADDRESS, treasury);
+    let attempt = solana_sdk::transaction::Transaction::new_signed_with_payer(
+        &[settle(1)],
+        Some(&keeper.pubkey()),
+        &[&keeper],
+        orphan.latest_blockhash(),
+    );
+    let err = orphan.send_transaction(attempt).unwrap_err();
+    assert!(err
+        .meta
+        .logs
+        .iter()
+        .any(|l| l.contains("Error Code: Price.")));
+    assert_eq!(supply(&orphan), 0);
+    assert_eq!(
+        orphan.get_account(&vault().protocol),
+        vm.get_account(&vault().protocol)
+    );
+    assert_eq!(orphan.get_account(&epoch(1)), vm.get_account(&epoch(1)));
+
+    send(&mut vm, &keeper, settle(1));
+    let raw = 2 * ONE_ORE + 1;
+    let net = raw - raw / 10;
+    let day: MiningEpoch = local(&vm, epoch(1));
+    assert_eq!(supply(&vm), net);
+    assert_eq!(balance(&vm, pda(&[b"permanent"])), ONE_ORE);
+    assert_eq!(balance(&vm, pda(&[b"principal"])), net - ONE_ORE);
+    assert_eq!((day.principal, day.weight), (net - ONE_ORE, 0));
+    assert_eq!(day.outstanding, 1);
+    tx(&mut vm, &[&keeper], &other[0], true);
 }
 
 #[test]

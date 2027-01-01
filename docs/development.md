@@ -12,6 +12,7 @@ Use an isolated development environment. The commands below build code, read pub
 | [`crates/accounting`](../crates/accounting) | Shared net backing, issuance and redemption calculations |
 | [`ops`](../ops) | RPC checks, canonical instructions, transaction planning, keeper and local CLI |
 | [`sdk`](../sdk) | TypeScript quotes, wallet summaries, Solana pool reader, unsigned instructions and Rust comparisons |
+| [`verification`](../verification/README.md) | Optional Kani and Z3 checks of solvency, conservation and recovery |
 | [`tests/native`](../tests/native) | Opt-in LiteSVM integration tests and a development-only adapter for the two Solana SDK generations |
 | [`scripts/check-native.sh`](../scripts/check-native.sh) | One read-only snapshot request, deployment verification and optional local execution |
 
@@ -105,7 +106,9 @@ The [snapshot check](../programs/uore_epoch/tests/compatibility.rs) fails on une
 
 The [local lifecycle tests](../tests/native/tests/lifecycle.rs) load the captured executables with disposable accounts. One round runs ORE reset using controlled board, clock and Entropy inputs. A separate test spends from the 0.01 SOL minimum across all 1,100 rounds of a mining day, verifies that early refunds fail and reconciles the final refund. It uses controlled awards and executes the deployment, checkpoint and settlement instructions each round.
 
-Other cases cover wallet resumption, collection, keeper takeover, external checkpointing and redemption by a transferee. The test adapter confirms serialized transaction bytes survive conversion between SDK versions. These tests cannot establish future rewards, production uptime or independent security assurance.
+Other cases cover bootstrap dust and positive residual backing, wallet resumption, collection, keeper takeover, external checkpointing and redemption by a transferee. The test adapter confirms serialized transaction bytes survive conversion between SDK versions. These tests cannot establish future rewards, production uptime or independent security assurance.
+
+The [accounting verification guide](../verification/README.md) describes the recovery, escrow and redemption cases and their assumptions. To include Kani and Z3 with the same local lifecycle tests, use `./verification/check.sh --lifecycle` after installing the verification tools and saving the snapshot.
 
 ### Reproduce the ORE executable
 
