@@ -3,6 +3,9 @@ members = ["crates/accounting", "programs/uore_epoch", "ops", "tests/native"]
 default-members = ["crates/accounting", "programs/uore_epoch", "ops"]
 resolver = "2"
 
+[workspace.package]
+license = "Apache-2.0"
+
 [profile.release]
 overflow-checks = true
 lto = "fat"
