@@ -43,3 +43,7 @@ cargo test --locked
 ```
 
 The [development guide](docs/development.md) covers local integration tests. The program retains the name `uore_epoch` for compatibility.
+
+## License
+
+liquORE is licensed under the [Apache License, Version 2.0](LICENSE).

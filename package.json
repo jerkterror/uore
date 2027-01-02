@@ -2,6 +2,7 @@
   "name": "@liquore/sdk",
   "version": "0.1.0-preview.2",
   "private": true,
+  "license": "Apache-2.0",
   "description": "Experimental TypeScript client for the liquORE protocol",
   "type": "module",
   "engines": {
